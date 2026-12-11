@@ -22,7 +22,14 @@ import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.Locale;
-
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private static final int SPEECH_REQUEST = 10;
     private static final int AUDIO_PERMISSION = 11;
@@ -32,7 +39,11 @@ public class MainActivity extends Activity {
     private Spinner language;
     private String localeTag = "gu-IN";
     private boolean ttsReady = false;
+private final ExecutorService aiExecutor =
+        Executors.newSingleThreadExecutor();
 
+private static final String AI_URL =
+        "https://qggzkveiwrrbgilwxkmx.supabase.co/functions/v1/jarvis-chat";
     @Override public void onCreate(Bundle saved) {
         super.onCreate(saved);
         buildScreen();
@@ -75,7 +86,7 @@ public class MainActivity extends Activity {
         coreParams.setMargins(0, dp(8), 0, dp(4));
         page.addView(core, coreParams);
 
-        LinearLayout telemetry = new LinearLayout(this);
+        LinearLayout telemetry = new LinearLayout (this);
         telemetry.setOrientation(LinearLayout.HORIZONTAL);
         telemetry.setGravity(Gravity.CENTER);
         telemetry.setPadding(0, dp(4), 0, dp(10));
@@ -351,9 +362,8 @@ public class MainActivity extends Activity {
 
         } else if (containsAny(q, "jarvis", "જાર્વિસ", "जार्विस")) {
             speak("હા સર, બોલો.");
-
         } else {
-            speak("આ કમાન્ડ હજી ઉમેરાઈ નથી. ઉપલબ્ધ કમાન્ડ જોવા Help દબાવો.");
+            askAI(raw);
         }
     }
 
