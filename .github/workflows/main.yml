@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download repository
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Set up Java
@@ -28,15 +28,12 @@ jobs:
         with:
           gradle-version: '8.9'
 
-      - name: Extract JARVIS project
-        run: |
-          unzip -q JARVIS_ANDROID_Complete.zip -d project
-          cd project/JARVIS_ANDROID_Complete
-          gradle assembleDebug
+      - name: Build JARVIS APK
+        run: gradle assembleDebug
 
-      - name: Save APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: JARVIS-debug-apk
-          path: project/JARVIS_ANDROID_Complete/app/build/outputs/apk/debug/app-debug.apk
-          
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
