@@ -1,0 +1,20 @@
+JARVIS ANDROID — CHANGELOG
+
+1.7.9 (source changes in progress; final build/test status pending)
+- Notification listener now stores visible notification text locally and never speaks automatically.
+- Added manual notification reading, explicit AI explanation, and explicit notification quick-reply support where apps expose RemoteInput.
+- Added one-shot Accessibility message sender for explicit WhatsApp, default SMS, and Telegram send commands, with exact-draft matching and expiry.
+- Added safer local Supabase Publishable Key entry and validation; legacy JWT keys are accepted only for role=anon.
+- Improved natural AI conversation instructions, Roman Gujarati style matching, and local conversation context.
+- Added opt-in continuous conversation mode that listens again after each spoken response only while the app stays foregrounded.
+- Persisted selected voice language across app restarts and localized common local-command responses.
+- Improved Bluetooth SCO connection/disconnection handling and phone-audio fallback.
+- Clarified regular SIM-call AI audio limitations in the call screen.
+- Added opt-in smart reply: AI drafts a short response to the latest eligible notification and uses its RemoteInput action only after an explicit command.
+- Added generic installed-app launching by launcher label, with a chooser for ambiguous matches.
+- Added in-app Supabase Publishable Key entry with validation that rejects service_role JWT keys.
+- Added the Android audio-settings permission required for volume and Bluetooth audio routing.
+- Final build and device testing have not yet been completed.
+
+1.7.8 baseline
+- Basic dialer foundation, call controls, contact lookup for WhatsApp, Bluetooth voice routing, and Supabase AI chat.

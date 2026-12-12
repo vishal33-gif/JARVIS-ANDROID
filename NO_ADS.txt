@@ -1,0 +1,3 @@
+NO ADS POLICY
+This project contains no advertising SDK, ad banner, ad network integration, or ad-serving code.
+No AdMob dependency is included.
