@@ -1,0 +1,3 @@
+<resources>
+    <string name="jarvis_accessibility_description">Allows JARVIS to press Send only after you explicitly give a send command and the prepared message text matches.</string>
+</resources>
