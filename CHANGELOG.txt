@@ -1,9 +1,11 @@
 JARVIS ANDROID — CHANGELOG
 
-1.7.9 (source changes in progress; final build/test status pending)
-- Notification listener now stores visible notification text locally and never speaks automatically.
+1.8.0 (source changes in progress; final build/test status pending)
+- Notification listener captures visible notifications locally even when manual reading is OFF; the OFF toggle no longer clears the saved queue.
+- Notification reading, explanation, and quick-reply remain gated by the user's explicit setting and command; no automatic notification speech.
+- Notification listener stores up to 12 recent items and excludes likely OTP, security-code, bank and payment alerts.
 - Added manual notification reading, explicit AI explanation, and explicit notification quick-reply support where apps expose RemoteInput.
-- Added one-shot Accessibility message sender for explicit WhatsApp, default SMS, and Telegram send commands, with exact-draft matching and expiry.
+- Hardened the one-shot Accessibility message sender: it now requires the selected app, a visible matching recipient phone number, and exact text in an editable compose field before pressing a clearly labelled Send control; otherwise it leaves the draft untouched.
 - Added safer local Supabase Publishable Key entry and validation; legacy JWT keys are accepted only for role=anon.
 - Improved natural AI conversation instructions, Roman Gujarati style matching, and local conversation context.
 - Added opt-in continuous conversation mode that listens again after each spoken response only while the app stays foregrounded.
@@ -14,6 +16,7 @@ JARVIS ANDROID — CHANGELOG
 - Added generic installed-app launching by launcher label, with a chooser for ambiguous matches.
 - Added in-app Supabase Publishable Key entry with validation that rejects service_role JWT keys.
 - Added the Android audio-settings permission required for volume and Bluetooth audio routing.
+- Updated Android app version to 1.8.0 (versionCode 19).
 - Final build and device testing have not yet been completed.
 
 1.7.8 baseline

@@ -27,14 +27,15 @@ MESSAGES
 - Example: "SMS to +919876543210 saying I will reach soon".
 - Example: "Telegram message to +919876543210 saying Hello".
 - To let JARVIS press Send, enable JARVIS Message Sender under Android Accessibility settings using the in-app setup button.
-- The sender is one-shot, only armed by an explicit send command, checks that the visible draft matches the requested text, and expires after 90 seconds.
-- UI layouts and button labels vary by app and phone. If the app does not expose a matching accessible Send control, the message may remain as a draft and require manual sending.
+- The sender is one-shot, only armed by an explicit send command, and expires after 90 seconds. Before attempting Send, it requires the selected messaging app, a visible matching recipient phone number, and the exact requested text inside an editable compose field.
+- UI layouts and button labels vary by app and phone. If the recipient, editable draft, or a clearly labelled Send control cannot be verified, JARVIS will not press Send; the message may remain as a draft for manual review and sending.
 - Instagram, Messenger, Signal and Discord do not yet have complete app-specific compose/send flows in this source package. Some apps may expose a notification quick-reply action instead.
 
 NOTIFICATIONS AND REPLIES
 - Notification Access is optional and must be enabled by the user in Android settings.
 - Manual notification reading is OFF by default. JARVIS never speaks automatically when a notification arrives.
-- When enabled, visible notification text is stored locally in a small queue (up to 12 items) and read only when the user asks. Turning the feature OFF clears the queue.
+- Visible notification text is stored locally in a small queue (up to 12 items), even while the manual-read setting is OFF. JARVIS never speaks automatically when a notification arrives.
+- The manual-read setting controls whether JARVIS may read, explain, or use notification quick-reply actions after an explicit user command. Turning it OFF does not erase the saved queue; turning it ON again allows the user to request reading.
 - Likely OTP, security-code, bank and payment notifications are excluded from storage.
 - "Explain notifications" sends the visible queued notification text to the configured Supabase AI service only after the user explicitly asks. JARVIS announces this before sending.
 - An explicit "reply to last message saying ..." command may use a supported notification RemoteInput quick-reply action. This is only attempted for selected messaging apps when the notification provides a free-form reply action.
