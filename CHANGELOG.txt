@@ -1,5 +1,11 @@
 JARVIS ANDROID — CHANGELOG
 
+1.8.3 (full source review follow-up; build/device validation pending)
+- Restore the saved voice language immediately on app startup, before the speech and TTS engines initialize.
+- Extend notification sensitive-content filtering to common Hindi banking, payment, OTP, login and security terms.
+- Prevent Android sticky-service restart from reactivating the foreground session after the user has switched JARVIS OFF.
+- Final Gradle build and OPPO device validation remain pending.
+
 1.8.0 (source changes in progress; final build/test status pending)
 - Notification listener captures visible notifications locally even when manual reading is OFF; the OFF toggle no longer clears the saved queue.
 - Notification reading, explanation, and quick-reply remain gated by the user's explicit setting and command; no automatic notification speech.
@@ -33,3 +39,38 @@ VERSION 1.8.1 — SOURCE AUDIT UPDATE
 - Removed the duplicate DIAL intent filter from AndroidManifest.xml.
 - Updated README to describe these safeguards and current behavior.
 - Source changes are not yet built or device-tested.
+
+
+VERSION 1.8.2 — CONSOLIDATED UI AND SESSION UPDATE
+- Replaced the crowded Home Screen with the animated holographic JARVIS Core, ON/OFF control, and bottom-right Settings button only.
+- Moved voice, language, AI configuration, conversation, calls/messages, Bluetooth, notifications, permissions, privacy, and diagnostics into Settings.
+- Added installed TTS voice selection and preview with a lower-pitch preference; actual voice availability depends on the phone's TTS engine.
+- Replaced the external speech-recognition activity with SpeechRecognizer callbacks to avoid an in-app microphone/listening overlay. Android system privacy indicators remain visible as required.
+- Added a user-enabled foreground session service and persistent notification; it does not run an always-on microphone or wake word.
+- Added a one-time visual Supabase setup prompt instead of repeating the missing-key voice message; continuous mode can resume without repeating that prompt.
+- Added local diagnostics and app permission/battery settings shortcuts.
+- Notification queue entries are cleared only after TTS completes and only when the exact queued item has not changed.
+- Smart notification replies verify the original notification context is unchanged before using its reply action.
+- Incoming-call screen can announce the available caller name/number when the installed TTS engine is ready; Android handles the ringtone.
+
+
+VERSION 1.8.3 — SOURCE REVIEW AND SAFETY FIXES
+- Removed the obsolete TEST VOICE INPUT, typed command field, and RUN COMMAND test controls from Settings; voice capture is initiated from the Home Core.
+- Restricted SpeechRecognizer start to an enabled, foreground Home session; opening Settings stops active capture without disabling opt-in continuous conversation, which resumes on return Home.
+- Fixed addressed commands such as “JARVIS, open YouTube” so the assistant name no longer swallows the actual request.
+- Hardened one-shot message sending by requiring the active accessibility window package to match the explicitly selected messaging app and preserving case-sensitive draft-text verification.
+- Expanded best-effort filtering of likely authentication, login, password, banking, UPI, wallet, refund, balance and transaction notifications.
+- Updated the in-call screen to show the current MUTE/UNMUTE action, reset mute state when the active call changes, and close when no tracked call remains; call UI reuses an existing screen when possible.
+- Added dial-string validation before requesting call permission or attempting a call, while keeping the dial-pad * and # keys usable.
+- Kept the supported voice-language choices focused on Gujarati, Hindi and English (en-IN); local prompts and voice preview follow the selected language.
+- Local permission, messaging, notification and AI error prompts now follow the selected voice language.
+- Preferred installed TTS voices whose engine names explicitly label them male on startup and in Settings, where available; all installed language voices remain available as a fallback.
+- Routed ordinary replies, announcements and manual notification readouts through the configured Bluetooth SCO voice route when connected, while avoiding the call audio path.
+- Enforced the smart-reply prompt’s 240-character maximum before a generated reply can be sent.
+- Added a spoken, language-matched error response when a normal AI request fails instead of leaving Home-screen voice users without feedback.
+- Added a Settings status update after the Android session-notification permission result.
+- Synced the Home ON/OFF state with the service preference if Android rejects the foreground session start. Turning JARVIS OFF stops current speech and cancels pending announcement actions.
+- Paused continuous re-listening while an AI request is running to avoid overlapping speech capture and AI responses. Turning JARVIS OFF, clearing conversation memory, or closing the screen invalidates pending AI callbacks; each request uses a stable history snapshot.
+- Documented that sensitive Android permissions may trigger Play Protect warnings and that they must not be bypassed.
+- Updated source version to 1.8.3 (versionCode 22).
+- Source review changes are not yet built or device-tested.
