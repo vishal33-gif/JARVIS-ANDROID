@@ -21,3 +21,15 @@ JARVIS ANDROID — CHANGELOG
 
 1.7.8 baseline
 - Basic dialer foundation, call controls, contact lookup for WhatsApp, Bluetooth voice routing, and Supabase AI chat.
+
+
+VERSION 1.8.1 — SOURCE AUDIT UPDATE
+- Fixed notification batch cleanup so only the notifications actually read aloud are removed; older queued entries remain available.
+- Bound smart notification replies to the original notification key and verify that notification is still active before sending.
+- Fixed InCallActivity listener cleanup so an older Activity cannot clear a newer Activity listener.
+- Updated InCallService to track multiple calls and choose a live active/ringing call instead of losing track when one call disconnects.
+- Tightened one-shot message-send recipient verification to the upper conversation header area.
+- Improved dial-pad editing at the cursor and preserved the number while CALL_PHONE permission is requested.
+- Removed the duplicate DIAL intent filter from AndroidManifest.xml.
+- Updated README to describe these safeguards and current behavior.
+- Source changes are not yet built or device-tested.
