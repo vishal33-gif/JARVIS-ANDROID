@@ -92,6 +92,11 @@ public class DialerActivity extends Activity {
             Toast.makeText(this, "Enter a phone number", Toast.LENGTH_SHORT).show();
             return;
         }
+        String digits = value.replaceAll("[^0-9]", "");
+        if (!value.matches("[+0-9*#(). -]+") || digits.length() < 3 || digits.length() > 20) {
+            Toast.makeText(this, "Enter a valid phone number", Toast.LENGTH_SHORT).show();
+            return;
+        }
         if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED) {
             pendingNumber = value;
             requestPermissions(new String[]{Manifest.permission.CALL_PHONE}, CALL_PERMISSION_REQUEST);

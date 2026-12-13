@@ -1,6 +1,12 @@
 package com.vishal.jarvis;
 
 import android.app.Activity;
+import android.Manifest;
+import android.content.pm.PackageManager;
+import android.provider.ContactsContract;
+import android.database.Cursor;
+import android.net.Uri;
+import android.speech.tts.TextToSpeech;
 import android.os.Bundle;
 import android.telecom.Call;
 import android.view.Gravity;
@@ -18,6 +24,10 @@ public class InCallActivity extends Activity {
     private Button hangup;
     private Button mute;
     private boolean muted;
+    private TextToSpeech callTts;
+    private boolean callTtsReady;
+    private Call announcedCall;
+    private Call muteTargetCall;
     private final UiListener uiCallback = this::refresh;
 
     @Override public void onCreate(Bundle state) {
@@ -50,8 +60,15 @@ public class InCallActivity extends Activity {
         reject = new Button(this); reject.setText("REJECT");
         reject.setOnClickListener(v -> { Call c = JarvisInCallService.currentCall; if (c != null) c.reject(false, null); finish(); });
         root.addView(reject);
-        mute = new Button(this); mute.setText("MUTE / UNMUTE");
-        mute.setOnClickListener(v -> { Call c = JarvisInCallService.currentCall; if (c != null) { muted = !muted; JarvisInCallService.setCallMuted(muted); } });
+        mute = new Button(this); mute.setText("MUTE");
+        mute.setOnClickListener(v -> {
+            Call c = JarvisInCallService.currentCall;
+            if (c != null) {
+                muted = !muted;
+                JarvisInCallService.setCallMuted(muted);
+                mute.setText(muted ? "UNMUTE" : "MUTE");
+            }
+        });
         root.addView(mute);
         hangup = new Button(this); hangup.setText("END CALL");
         hangup.setOnClickListener(v -> { Call c = JarvisInCallService.currentCall; if (c != null) c.disconnect(); finish(); });
@@ -59,6 +76,28 @@ public class InCallActivity extends Activity {
         setContentView(root);
         JarvisInCallService.uiListener = uiCallback;
         refresh();
+        callTts = new TextToSpeech(this, result -> {
+            callTtsReady = result == TextToSpeech.SUCCESS;
+            if (callTtsReady) {
+                android.content.SharedPreferences prefs = getSharedPreferences("jarvis_memory", MODE_PRIVATE);
+                String language = prefs.getString("voice_language", "gu-IN");
+                callTts.setLanguage(java.util.Locale.forLanguageTag(language));
+                callTts.setSpeechRate(0.90f);
+                callTts.setPitch(0.78f);
+                String voiceName = prefs.getString("voice_name", "");
+                if (!voiceName.isEmpty() && callTts.getVoices() != null) {
+                    String lang = java.util.Locale.forLanguageTag(language).getLanguage();
+                    for (android.speech.tts.Voice voice : callTts.getVoices()) {
+                        if (voice != null && voice.getLocale() != null && voiceName.equals(voice.getName())
+                                && lang.equalsIgnoreCase(voice.getLocale().getLanguage())) {
+                            callTts.setVoice(voice);
+                            break;
+                        }
+                    }
+                }
+                refresh();
+            }
+        });
     }
 
     static void notifyUiChanged() {
@@ -69,12 +108,56 @@ public class InCallActivity extends Activity {
     private void refresh() {
         runOnUiThread(() -> {
             Call c = JarvisInCallService.currentCall;
-            if (c == null) { status.setText("NO ACTIVE CALL"); caller.setText(""); answer.setEnabled(false); reject.setEnabled(false); hangup.setEnabled(false); mute.setEnabled(false); return; }
+            if (c == null) {
+                finish();
+                return;
+            }
+            if (muteTargetCall != c) {
+                muteTargetCall = c;
+                muted = false;
+                mute.setText("MUTE");
+            }
             int state = c.getState();
             status.setText(state == Call.STATE_RINGING ? "INCOMING CALL" : state == Call.STATE_ACTIVE ? "CALL CONNECTED" : "CALL IN PROGRESS");
             String display = "Unknown caller";
-            if (c.getDetails() != null && c.getDetails().getHandle() != null) display = c.getDetails().getHandle().getSchemeSpecificPart();
+            String phoneNumber = null;
+            if (c.getDetails() != null) {
+                if (c.getDetails().getCallerDisplayName() != null && !c.getDetails().getCallerDisplayName().trim().isEmpty()) {
+                    display = c.getDetails().getCallerDisplayName().trim();
+                }
+                if (c.getDetails().getHandle() != null) {
+                    phoneNumber = c.getDetails().getHandle().getSchemeSpecificPart();
+                    if ("Unknown caller".equals(display) && phoneNumber != null) display = phoneNumber;
+                }
+            }
+            if (phoneNumber != null && checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED) {
+                Cursor cursor = null;
+                try {
+                    Uri lookup = Uri.withAppendedPath(ContactsContract.PhoneLookup.CONTENT_FILTER_URI, Uri.encode(phoneNumber));
+                    cursor = getContentResolver().query(lookup,
+                            new String[]{ContactsContract.PhoneLookup.DISPLAY_NAME}, null, null, null);
+                    if (cursor != null && cursor.moveToFirst()) {
+                        String contactName = cursor.getString(0);
+                        if (contactName != null && !contactName.trim().isEmpty()) display = contactName.trim() + "  •  " + phoneNumber;
+                    }
+                } catch (Exception ignored) { }
+                finally { if (cursor != null) cursor.close(); }
+            }
             caller.setText(display);
+            if (state == Call.STATE_RINGING && announcedCall != c && callTtsReady && callTts != null) {
+                announcedCall = c;
+                android.content.SharedPreferences prefs = getSharedPreferences("jarvis_memory", MODE_PRIVATE);
+                String language = prefs.getString("voice_language", "gu-IN");
+                String announcement;
+                if (language.toLowerCase(java.util.Locale.ROOT).startsWith("hi")) {
+                    announcement = "" + display + " की कॉल आ रही है।";
+                } else if (language.toLowerCase(java.util.Locale.ROOT).startsWith("en")) {
+                    announcement = "Incoming call from " + display;
+                } else {
+                    announcement = display + " તરફથી ફોન આવે છે.";
+                }
+                callTts.speak(announcement, TextToSpeech.QUEUE_FLUSH, null, "JARVIS_INCOMING_CALL");
+            }
             boolean ringing = state == Call.STATE_RINGING;
             answer.setEnabled(ringing); reject.setEnabled(ringing); hangup.setEnabled(!ringing); mute.setEnabled(!ringing);
         });
@@ -82,6 +165,7 @@ public class InCallActivity extends Activity {
 
     @Override protected void onDestroy() {
         if (JarvisInCallService.uiListener == uiCallback) JarvisInCallService.uiListener = null;
+        if (callTts != null) { callTts.stop(); callTts.shutdown(); callTts = null; }
         super.onDestroy();
     }
 }

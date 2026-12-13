@@ -55,7 +55,12 @@ public class JarvisNotificationListener extends NotificationListenerService {
 
     public static boolean replyToMessageKey(String expectedKey, String replyText) {
         JarvisNotificationListener service = activeInstance;
-        return service != null && service.sendReplyForKey(expectedKey, replyText);
+        return service != null && service.sendReplyForKey(expectedKey, null, replyText);
+    }
+
+    public static boolean replyToMessageKey(String expectedKey, String expectedContext, String replyText) {
+        JarvisNotificationListener service = activeInstance;
+        return service != null && service.sendReplyForKey(expectedKey, expectedContext, replyText);
     }
 
     public static void clearLatestReplyAction() {
@@ -89,8 +94,11 @@ public class JarvisNotificationListener extends NotificationListenerService {
         }
     }
 
-    private synchronized boolean sendReplyForKey(String expectedKey, String replyText) {
+    private synchronized boolean sendReplyForKey(String expectedKey, String expectedContext, String replyText) {
+        String currentContext = "App: " + latestReplyApp + "\nSender/title: " + latestReplyTitle
+                + "\nVisible message: " + latestReplyText;
         if (expectedKey == null || !expectedKey.equals(latestReplyKey)
+                || (expectedContext != null && !expectedContext.equals(currentContext))
                 || replyText == null || replyText.trim().isEmpty() || latestReplyAction == null
                 || latestRemoteInputs == null || System.currentTimeMillis() - latestReplyTimestamp > 15 * 60 * 1000L) {
             return false;
@@ -186,7 +194,7 @@ public class JarvisNotificationListener extends NotificationListenerService {
 
         // Do not retain likely one-time codes, banking or payment alerts.
         String sensitive = (title + " " + text).toLowerCase(java.util.Locale.ROOT);
-        if (sensitive.matches("(?s).*(otp|one[- ]time password|verification code|security code|payment|bank|upi|ઓટીપી|બેંક|પેમેન્ટ).*")) return;
+        if (sensitive.matches("(?s).*(otp|one[- ]time password|verification( code)?|auth(entication)? code|two[- ]factor|2fa|2[- ]step|security|login|sign[- ]?in|pin code|access code|password|passcode|payment|bank|upi|transaction|debit|credit|card alert|netbanking|wallet|withdrawal|cash withdrawal|refund|purchase alert|balance|transfer|ઓટીપી|બેંક|પેમેન્ટ|વ્યવહાર|કાર્ડ|પાસવર્ડ|સુરક્ષા કોડ|ખાતામાંથી|ओटीपी|बैंक|भुगतान|पेमेंट|लेनदेन|डेबिट|क्रेडिट|कार्ड|पासवर्ड|सुरक्षा|लॉगिन|प्रवेश|सत्यापन|पिन|निकासी|रिफंड|बैलेंस|ट्रांसफर|खाता).*")) return;
 
         if (REPLY_APPS.contains(sbn.getPackageName()) && n.actions != null) {
             synchronized (this) {

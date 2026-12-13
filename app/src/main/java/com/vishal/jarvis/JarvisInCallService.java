@@ -71,7 +71,9 @@ public class JarvisInCallService extends InCallService {
         }
         chooseCurrentCall();
         Intent intent = new Intent(this, InCallActivity.class);
-        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
+                | Intent.FLAG_ACTIVITY_CLEAR_TOP
+                | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         try { startActivity(intent); } catch (Exception ignored) {
             // Android may restrict background activity launches on some builds.
         }

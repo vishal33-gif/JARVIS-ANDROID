@@ -24,6 +24,8 @@ import android.provider.AlarmClock;
 import android.os.Bundle;
 import android.content.SharedPreferences;
 import android.speech.RecognizerIntent;
+import android.speech.SpeechRecognizer;
+import android.speech.RecognitionListener;
 import android.speech.tts.TextToSpeech;
 import android.speech.tts.UtteranceProgressListener;
 import android.view.Gravity;
@@ -55,11 +57,11 @@ import java.util.concurrent.Executors;
 public class MainActivity extends Activity {
     private interface AiReplyCallback { void onReplyGenerated(String reply); }
 
-    private static final int SPEECH_REQUEST = 10;
     private static final int AUDIO_PERMISSION = 11;
     private static final int PHONE_PERMISSION = 12;
     private static final int BLUETOOTH_PERMISSION = 13;
     private static final int CONTACT_PERMISSION = 14;
+    private static final int NOTIFICATION_PERMISSION = 15;
     private String pendingContactMessage = null;
 
     private static final String AI_URL =
@@ -75,9 +77,14 @@ public class MainActivity extends Activity {
 
     private TextToSpeech tts;
     private TextView status, transcript;
-    private EditText commandInput;
     private EditText supabaseKeyInput;
     private Spinner language;
+    private Spinner voiceSpinner;
+    private ArrayList<android.speech.tts.Voice> installedVoices = new ArrayList<>();
+    private SpeechRecognizer speechRecognizer;
+    private boolean jarvisEnabled = false;
+    private boolean settingsVisible = false;
+    private Button powerButton;
     private Button notificationToggle;
     private Button conversationModeButton;
     private Button callMonitorButton;
@@ -96,48 +103,74 @@ public class MainActivity extends Activity {
     private boolean ttsReady = false;
     private boolean continuousConversationEnabled = false;
     private boolean activityResumed = false;
+    private boolean aiRequestInProgress = false;
+    private int aiRequestGeneration = 0;
     private JSONArray conversationHistory = new JSONArray();
+    private java.util.HashMap<String, String> pendingNotificationBatchSnapshots = new java.util.HashMap<>();
+    private Runnable pendingSpeechAction;
+    private String pendingSpeechActionId = "";
     private static final String PREFS_NAME = "jarvis_memory";
     private static final String HISTORY_KEY = "conversation_history";
     private static final int MAX_HISTORY_MESSAGES = 12;
 
     private static final String[] LANGUAGE_NAMES = {
-            "Gujarati", "Hindi", "English", "Marathi", "Bengali",
-            "Tamil", "Telugu", "Kannada", "Malayalam", "Punjabi",
-            "Urdu", "Arabic", "Spanish", "French", "German",
-            "Portuguese", "Japanese", "Chinese", "Russian", "Italian",
-            "Indonesian", "Turkish"
+            "Gujarati", "Hindi", "English"
     };
     private static final String[] LANGUAGE_TAGS = {
-            "gu-IN", "hi-IN", "en-US", "mr-IN", "bn-IN", "ta-IN",
-            "te-IN", "kn-IN", "ml-IN", "pa-IN", "ur-IN", "ar-SA",
-            "es-ES", "fr-FR", "de-DE", "pt-PT", "ja-JP", "zh-CN",
-            "ru-RU", "it-IT", "id-ID", "tr-TR"
+            "gu-IN", "hi-IN", "en-IN"
     };
-
     @Override
     public void onCreate(Bundle saved) {
         super.onCreate(saved);
+        SharedPreferences startupPrefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        jarvisEnabled = startupPrefs.getBoolean("jarvis_enabled", false);
+        localeTag = startupPrefs.getString("voice_language", "gu-IN");
+        boolean supportedLanguage = false;
+        for (String supportedTag : LANGUAGE_TAGS) {
+            if (supportedTag.equalsIgnoreCase(localeTag)) {
+                supportedLanguage = true;
+                break;
+            }
+        }
+        if (!supportedLanguage) localeTag = "gu-IN";
         buildScreen();
         loadConversationHistory();
         telephonyManager = (TelephonyManager) getSystemService(TELEPHONY_SERVICE);
         audioManager = (AudioManager) getSystemService(AUDIO_SERVICE);
         registerBluetoothScoReceiver();
+        if (jarvisEnabled) {
+            try {
+                Intent activeService = new Intent(this, JarvisForegroundService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(activeService); else startService(activeService);
+            } catch (Exception ignored) {
+                jarvisEnabled = false;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean("jarvis_enabled", false).apply();
+                refreshPowerButton();
+            }
+        }
 
         tts = new TextToSpeech(this, result -> {
             ttsReady = result == TextToSpeech.SUCCESS;
             if (ttsReady) {
                 setVoiceLanguage();
+                if (settingsVisible) populateVoiceChoices();
                 tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
                     @Override public void onStart(String utteranceId) { }
                     @Override public void onDone(String utteranceId) {
                         runOnUiThread(() -> {
+                            if ("JARVIS_NOTIFICATION_BATCH".equals(utteranceId)) clearSpokenNotificationBatch();
+                            if (pendingSpeechAction != null && utteranceId.equals(pendingSpeechActionId)) {
+                                Runnable action = pendingSpeechAction;
+                                pendingSpeechAction = null;
+                                pendingSpeechActionId = "";
+                                action.run();
+                            }
                             if (continuousConversationEnabled && activityResumed && !isFinishing()) listen();
                         });
                     }
                     @Override public void onError(String utteranceId) { }
                 });
-                updateStatus("SYSTEM ONLINE — TAP THE MIC OR TYPE A COMMAND.");
+                updateStatus("VOICE ENGINE READY.");
             } else {
                 updateStatus("TEXT TO SPEECH IS NOT AVAILABLE.");
             }
@@ -145,34 +178,199 @@ public class MainActivity extends Activity {
     }
 
     private void buildScreen() {
+        settingsVisible = false;
+        android.widget.FrameLayout root = new android.widget.FrameLayout(this);
+        root.setBackgroundColor(0xFF080D1C);
+        LinearLayout center = new LinearLayout(this);
+        center.setOrientation(LinearLayout.VERTICAL);
+        center.setGravity(Gravity.CENTER);
+        center.setPadding(dp(18), dp(18), dp(18), dp(70));
+        JarvisCoreView core = new JarvisCoreView(this);
+        core.setContentDescription("JARVIS Core. Tap to speak when JARVIS is ON.");
+        LinearLayout.LayoutParams coreParams = new LinearLayout.LayoutParams(-1, dp(330));
+        coreParams.gravity = Gravity.CENTER;
+        center.addView(core, coreParams);
+        core.setOnClickListener(v -> {
+            if (jarvisEnabled) listen();
+        });
+        powerButton = new Button(this);
+        styleActionButton(powerButton);
+        powerButton.setText(jarvisEnabled ? "JARVIS  •  ON" : "JARVIS  •  OFF");
+        LinearLayout.LayoutParams powerParams = new LinearLayout.LayoutParams(dp(190), dp(52));
+        powerParams.gravity = Gravity.CENTER;
+        center.addView(powerButton, powerParams);
+        powerButton.setOnClickListener(v -> toggleJarvisPower());
+        root.addView(center, new android.widget.FrameLayout.LayoutParams(-1, -1));
+        Button settings = new Button(this);
+        settings.setText("⚙");
+        settings.setContentDescription("Settings");
+        settings.setTextSize(23);
+        settings.setTextColor(0xFFB9EFFF);
+        settings.setBackgroundTintList(android.content.res.ColorStateList.valueOf(0xFF172746));
+        android.widget.FrameLayout.LayoutParams settingsParams = new android.widget.FrameLayout.LayoutParams(dp(54), dp(54), Gravity.BOTTOM | Gravity.END);
+        settingsParams.setMargins(0, 0, dp(18), dp(18));
+        root.addView(settings, settingsParams);
+        settings.setOnClickListener(v -> showSettingsScreen());
+        setContentView(root);
+        refreshPowerButton();
+    }
+
+    private void showHomeScreen() {
+        settingsVisible = false;
+        buildScreen();
+        if (continuousConversationEnabled && jarvisEnabled && activityResumed && !aiRequestInProgress) listen();
+    }
+
+    private void showSettingsScreen() {
+        settingsVisible = true;
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+            speechRecognizer = null;
+        }
+        buildSettingsScreen();
+        if (ttsReady) populateVoiceChoices();
+        refreshNotificationToggle();
+        refreshMessageAccessibilityButton();
+        refreshDefaultPhoneButton();
+        refreshBluetoothAudioButton();
+        refreshCallMonitorButton();
+    }
+
+    private void toggleJarvisPower() {
+        jarvisEnabled = !jarvisEnabled;
+        getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean("jarvis_enabled", jarvisEnabled).apply();
+        if (jarvisEnabled) {
+            try {
+                Intent service = new Intent(this, JarvisForegroundService.class);
+                if (Build.VERSION.SDK_INT >= 26) startForegroundService(service); else startService(service);
+            } catch (Exception e) {
+                jarvisEnabled = false;
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit().putBoolean("jarvis_enabled", false).apply();
+                updateStatus("BACKGROUND SESSION COULD NOT START. CHECK APP PERMISSIONS.");
+            }
+        } else {
+            aiRequestGeneration++;
+            aiRequestInProgress = false;
+            if (tts != null) tts.stop();
+            pendingSpeechAction = null;
+            pendingSpeechActionId = "";
+            if (pendingNotificationBatchSnapshots != null) pendingNotificationBatchSnapshots.clear();
+            stopService(new Intent(this, JarvisForegroundService.class));
+            continuousConversationEnabled = false;
+            if (speechRecognizer != null) {
+                try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+                speechRecognizer = null;
+            }
+            refreshConversationModeButton();
+        }
+        refreshPowerButton();
+    }
+
+    private void refreshPowerButton() {
+        if (powerButton != null) powerButton.setText(jarvisEnabled ? "JARVIS  •  ON" : "JARVIS  •  OFF");
+    }
+
+    private void populateVoiceChoices() {
+        if (tts == null || voiceSpinner == null) return;
+        try {
+            installedVoices.clear();
+            ArrayList<String> labels = new ArrayList<>();
+            android.speech.tts.Voice selected = tts.getVoice();
+            int selectedIndex = 0;
+            ArrayList<android.speech.tts.Voice> languageVoices = new ArrayList<>();
+            ArrayList<android.speech.tts.Voice> maleNamedVoices = new ArrayList<>();
+            java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+            if (voices != null) {
+                String wantedLanguage = Locale.forLanguageTag(localeTag).getLanguage();
+                for (android.speech.tts.Voice voice : voices) {
+                    if (voice == null || voice.getLocale() == null) continue;
+                    if (!wantedLanguage.isEmpty()
+                            && !wantedLanguage.equalsIgnoreCase(voice.getLocale().getLanguage())) continue;
+                    languageVoices.add(voice);
+                    // Android TTS has no consistent public gender field. Prefer voices
+                    // whose engine name explicitly labels them male, when available.
+                    if (isMaleNamedVoice(voice)) maleNamedVoices.add(voice);
+                }
+            }
+            ArrayList<android.speech.tts.Voice> choices = maleNamedVoices.isEmpty()
+                    ? languageVoices : maleNamedVoices;
+            for (android.speech.tts.Voice voice : choices) {
+                installedVoices.add(voice);
+                labels.add((maleNamedVoices.isEmpty() ? "Installed • " : "Male-labelled • ")
+                        + voice.getName() + "  •  " + voice.getLocale().toLanguageTag());
+                if (selected != null && selected.getName().equals(voice.getName())) {
+                    selectedIndex = labels.size() - 1;
+                }
+            }
+            String saved = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString("voice_name", "");
+            if (!saved.isEmpty()) {
+                for (int i = 0; i < installedVoices.size(); i++) {
+                    if (saved.equals(installedVoices.get(i).getName())) {
+                        selectedIndex = i;
+                        break;
+                    }
+                }
+            }
+            if (!installedVoices.isEmpty()) {
+                android.speech.tts.Voice preferred = installedVoices.get(selectedIndex);
+                if (tts.setVoice(preferred) == TextToSpeech.SUCCESS) {
+                    getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                            .putString("voice_name", preferred.getName()).apply();
+                    tts.setSpeechRate(0.90f);
+                    tts.setPitch(0.78f);
+                }
+            }
+            if (labels.isEmpty()) labels.add("No installed voice for this language — system fallback");
+            voiceSpinner.setAdapter(new ArrayAdapter<String>(this,
+                    android.R.layout.simple_spinner_dropdown_item, labels));
+            voiceSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+                @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                    if (position >= 0 && position < installedVoices.size()) {
+                        android.speech.tts.Voice voice = installedVoices.get(position);
+                        if (tts != null && tts.setVoice(voice) == TextToSpeech.SUCCESS) {
+                            getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                                    .putString("voice_name", voice.getName()).apply();
+                            tts.setSpeechRate(0.90f);
+                            tts.setPitch(0.78f);
+                        }
+                    }
+                }
+                @Override public void onNothingSelected(AdapterView<?> parent) { }
+            });
+            voiceSpinner.setSelection(selectedIndex);
+        } catch (Exception ignored) { }
+    }
+
+    private void buildSettingsScreen() {
         ScrollView scroll = new ScrollView(this);
         LinearLayout page = new LinearLayout(this);
         page.setOrientation(LinearLayout.VERTICAL);
         page.setGravity(Gravity.CENTER_HORIZONTAL);
         page.setPadding(dp(22), dp(30), dp(22), dp(28));
-        page.setBackgroundColor(0xFF071426);
+        page.setBackgroundColor(0xFFF5F3FF);
         scroll.addView(page);
 
         TextView title = new TextView(this);
         title.setText("J A R V I S");
         title.setTextSize(30);
         title.setTypeface(null, Typeface.BOLD);
-        title.setTextColor(0xFF72E7FF);
+        title.setTextColor(0xFF51418A);
         title.setGravity(Gravity.CENTER);
         page.addView(title, full());
+        Button backHome = new Button(this);
+        backHome.setText("← HOME");
+        styleActionButton(backHome);
+        page.addView(backHome, full());
+        backHome.setOnClickListener(v -> showHomeScreen());
 
         TextView subtitle = new TextView(this);
-        subtitle.setText("PERSONAL AI ASSISTANT  •  NO ADS");
+        subtitle.setText("SYSTEM SETTINGS  •  PERSONAL AI ASSISTANT");
         subtitle.setTextSize(12);
-        subtitle.setTextColor(0xFF78AFCB);
+        subtitle.setTextColor(0xFF81789F);
         subtitle.setGravity(Gravity.CENTER);
         page.addView(subtitle, full());
 
-        JarvisCoreView core = new JarvisCoreView(this);
-        LinearLayout.LayoutParams coreParams =
-                new LinearLayout.LayoutParams(-1, dp(230));
-        coreParams.setMargins(0, dp(8), 0, dp(4));
-        page.addView(core, coreParams);
 
         LinearLayout telemetry = new LinearLayout(this);
         telemetry.setOrientation(LinearLayout.HORIZONTAL);
@@ -188,7 +386,7 @@ public class MainActivity extends Activity {
 
         TextView section = new TextView(this);
         section.setText("VOICE LANGUAGE");
-        section.setTextColor(0xFFB7D9EA);
+        section.setTextColor(0xFF51418A);
         section.setTextSize(15);
         section.setPadding(0, dp(24), 0, dp(6));
         page.addView(section, full());
@@ -220,6 +418,7 @@ public class MainActivity extends Activity {
                             getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                                     .putString("voice_language", localeTag).apply();
                             setVoiceLanguage();
+                            if (ttsReady) populateVoiceChoices();
                         }
                     }
 
@@ -228,9 +427,32 @@ public class MainActivity extends Activity {
                 });
         language.setSelection(savedLanguageIndex);
 
+        TextView voiceLabel = new TextView(this);
+        voiceLabel.setText("INSTALLED VOICE (SELECT AND PREVIEW)");
+        voiceLabel.setTextColor(0xFF51418A);
+        voiceLabel.setTextSize(12);
+        voiceLabel.setPadding(0, dp(16), 0, dp(5));
+        page.addView(voiceLabel, full());
+        voiceSpinner = new Spinner(this);
+        page.addView(voiceSpinner, full());
+        Button previewVoice = new Button(this);
+        previewVoice.setText("PREVIEW SELECTED VOICE");
+        styleActionButton(previewVoice);
+        page.addView(previewVoice, full());
+        previewVoice.setOnClickListener(v -> speakLocalized(
+                "નમસ્તે. હું JARVIS છું. અવાજ તૈયાર છે.",
+                "नमस्ते। मैं JARVIS हूँ। आवाज़ तैयार है।",
+                "Hello. I am JARVIS. Voice system ready."));
+
+        TextView aiSection = new TextView(this);
+        aiSection.setText("AI CONNECTION");
+        aiSection.setTextColor(0xFF51418A);
+        aiSection.setTextSize(15);
+        aiSection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(aiSection, full());
         TextView keyLabel = new TextView(this);
         keyLabel.setText("SUPABASE PUBLISHABLE KEY (SAVED ON THIS PHONE)");
-        keyLabel.setTextColor(0xFFB7D9EA);
+        keyLabel.setTextColor(0xFF51418A);
         keyLabel.setTextSize(12);
         keyLabel.setPadding(0, dp(16), 0, dp(5));
         page.addView(keyLabel, full());
@@ -255,39 +477,22 @@ public class MainActivity extends Activity {
         status = new TextView(this);
         status.setText("SYSTEM INITIALIZING...");
         status.setTextSize(17);
-        status.setTextColor(0xFFB7F3FF);
+        status.setTextColor(0xFF51418A);
         status.setGravity(Gravity.CENTER);
         status.setPadding(dp(12), dp(20), dp(12), dp(12));
         page.addView(status, full());
 
-        Button mic = new Button(this);
-        mic.setText("🎙  TAP TO SPEAK");
-        styleActionButton(mic);
-        page.addView(mic, full());
-        mic.setOnClickListener(v -> listen());
-
+        TextView conversationSection = new TextView(this);
+        conversationSection.setText("CONVERSATION");
+        conversationSection.setTextColor(0xFF51418A);
+        conversationSection.setTextSize(15);
+        conversationSection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(conversationSection, full());
         conversationModeButton = new Button(this);
         styleActionButton(conversationModeButton);
         page.addView(conversationModeButton, full());
         conversationModeButton.setOnClickListener(v -> toggleContinuousConversation());
         refreshConversationModeButton();
-
-        commandInput = new EditText(this);
-        commandInput.setSingleLine(true);
-        commandInput.setTextSize(16);
-        commandInput.setHint("Type a command...");
-        page.addView(commandInput, full());
-
-        Button send = new Button(this);
-        send.setText("RUN COMMAND");
-        styleActionButton(send);
-        page.addView(send, full());
-        send.setOnClickListener(v -> submitTypedCommand());
-
-        commandInput.setOnEditorActionListener((v, action, event) -> {
-            submitTypedCommand();
-            return true;
-        });
 
         TextView historyTitle = new TextView(this);
         historyTitle.setText("CONVERSATION");
@@ -300,8 +505,8 @@ public class MainActivity extends Activity {
         transcript = new TextView(this);
         transcript.setText("JARVIS: Online. Awaiting command.");
         transcript.setTextSize(14);
-        transcript.setTextColor(0xFFB7D9EA);
-        transcript.setBackgroundColor(0xFF10243A);
+        transcript.setTextColor(0xFF342B52);
+        transcript.setBackgroundColor(0xFFECE8FA);
         transcript.setPadding(dp(14), dp(14), dp(14), dp(14));
         page.addView(transcript, full());
 
@@ -317,12 +522,55 @@ public class MainActivity extends Activity {
         page.addView(clearChat, full());
         clearChat.setOnClickListener(v -> clearConversationHistory());
 
+        TextView callsSection = new TextView(this);
+        callsSection.setText("CALLS & MESSAGES");
+        callsSection.setTextColor(0xFF51418A);
+        callsSection.setTextSize(15);
+        callsSection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(callsSection, full());
+        TextView messagingAppsSection = new TextView(this);
+        messagingAppsSection.setText("MESSAGING APPS");
+        messagingAppsSection.setTextColor(0xFF51418A);
+        messagingAppsSection.setTextSize(12);
+        messagingAppsSection.setPadding(0, dp(16), 0, dp(6));
+        page.addView(messagingAppsSection, full());
+        Button whatsappButton = new Button(this);
+        whatsappButton.setText("OPEN WHATSAPP");
+        styleActionButton(whatsappButton);
+        page.addView(whatsappButton, full());
+        whatsappButton.setOnClickListener(v -> openPackage("com.whatsapp", "WhatsApp"));
+        Button telegramButton = new Button(this);
+        telegramButton.setText("OPEN TELEGRAM");
+        styleActionButton(telegramButton);
+        page.addView(telegramButton, full());
+        telegramButton.setOnClickListener(v -> openPackage("org.telegram.messenger", "Telegram"));
+        Button smsButton = new Button(this);
+        smsButton.setText("OPEN DEFAULT SMS APP");
+        styleActionButton(smsButton);
+        page.addView(smsButton, full());
+        smsButton.setOnClickListener(v -> {
+            Intent sms = new Intent(Intent.ACTION_MAIN);
+            sms.addCategory(Intent.CATEGORY_APP_MESSAGING);
+            launchIntentSafely(sms, "Messaging app");
+        });
+        TextView bluetoothSection = new TextView(this);
+        bluetoothSection.setText("BLUETOOTH VOICE");
+        bluetoothSection.setTextColor(0xFF51418A);
+        bluetoothSection.setTextSize(12);
+        bluetoothSection.setPadding(0, dp(16), 0, dp(6));
+        page.addView(bluetoothSection, full());
         bluetoothAudioButton = new Button(this);
         styleActionButton(bluetoothAudioButton);
         page.addView(bluetoothAudioButton, full());
         bluetoothAudioButton.setOnClickListener(v -> toggleBluetoothAudio());
         refreshBluetoothAudioButton();
 
+        TextView notificationsSection = new TextView(this);
+        notificationsSection.setText("NOTIFICATIONS  •  MANUAL READ ONLY");
+        notificationsSection.setTextColor(0xFF51418A);
+        notificationsSection.setTextSize(12);
+        notificationsSection.setPadding(0, dp(16), 0, dp(6));
+        page.addView(notificationsSection, full());
         notificationToggle = new Button(this);
         styleActionButton(notificationToggle);
         page.addView(notificationToggle, full());
@@ -354,10 +602,97 @@ public class MainActivity extends Activity {
         page.addView(notificationAccess, full());
         notificationAccess.setOnClickListener(v -> openNotificationAccessSettings());
 
+        TextView phoneSection = new TextView(this);
+        phoneSection.setText("PHONE PERMISSIONS & APP ACCESS");
+        phoneSection.setTextColor(0xFF51418A);
+        phoneSection.setTextSize(15);
+        phoneSection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(phoneSection, full());
+        TextView backgroundSection = new TextView(this);
+        backgroundSection.setText("BACKGROUND SESSION");
+        backgroundSection.setTextColor(0xFF51418A);
+        backgroundSection.setTextSize(12);
+        backgroundSection.setPadding(0, dp(16), 0, dp(6));
+        page.addView(backgroundSection, full());
+        TextView backgroundInfo = new TextView(this);
+        backgroundInfo.setText(jarvisEnabled
+                ? "JARVIS session is ON. A persistent Android notification is used; microphone is not kept open in the background."
+                : "JARVIS session is OFF. Turn it ON from the Home Screen to keep the session service active.");
+        backgroundInfo.setTextColor(0xFF716A85);
+        backgroundInfo.setTextSize(12);
+        page.addView(backgroundInfo, full());
+        TextView privacySection = new TextView(this);
+        privacySection.setText("PRIVACY & SECURITY");
+        privacySection.setTextColor(0xFF51418A);
+        privacySection.setTextSize(15);
+        privacySection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(privacySection, full());
+        if (Build.VERSION.SDK_INT >= 33) {
+            Button notificationPermission = new Button(this);
+            notificationPermission.setText("ALLOW JARVIS SESSION NOTIFICATION");
+            styleActionButton(notificationPermission);
+            page.addView(notificationPermission, full());
+            notificationPermission.setOnClickListener(v -> {
+                if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+                    updateStatus("NOTIFICATION PERMISSION IS ALREADY GRANTED.");
+                } else {
+                    requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_PERMISSION);
+                }
+            });
+        }
+        Button appPermissions = new Button(this);
+        appPermissions.setText("OPEN JARVIS APP PERMISSIONS");
+        styleActionButton(appPermissions);
+        page.addView(appPermissions, full());
+        appPermissions.setOnClickListener(v -> {
+            Intent intent = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+            launchIntentSafely(intent, "JARVIS app permissions");
+        });
+        TextView appSection = new TextView(this);
+        appSection.setText("APP INFO & DIAGNOSTICS");
+        appSection.setTextColor(0xFF51418A);
+        appSection.setTextSize(15);
+        appSection.setPadding(0, dp(24), 0, dp(6));
+        page.addView(appSection, full());
+        Button appInfo = new Button(this);
+        appInfo.setText("APP INFO & BATTERY SETTINGS");
+        styleActionButton(appInfo);
+        page.addView(appInfo, full());
+        appInfo.setOnClickListener(v -> {
+            try { startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)); }
+            catch (Exception e) { startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()))); }
+        });
+        Button privacy = new Button(this);
+        privacy.setText("PRIVACY & SECURITY DETAILS");
+        styleActionButton(privacy);
+        page.addView(privacy, full());
+        privacy.setOnClickListener(v -> new AlertDialog.Builder(this)
+                .setTitle("Privacy & Security")
+                .setMessage("Conversation text is sent to your configured Supabase AI endpoint when you use AI chat. Recent conversation context is stored locally. Notification text is stored locally and sent to AI only after you explicitly request an explanation or smart reply. Likely OTP, authentication, password, banking, UPI, payment and transaction alerts are filtered by visible text; this filter cannot recognize every sensitive alert. JARVIS does not hide Android privacy indicators or bypass permissions. Never enter a service-role key or private server secret in this app.")
+                .setPositiveButton("OK", null).show());
+        Button diagnostics = new Button(this);
+        diagnostics.setText("RUN LOCAL DIAGNOSTICS");
+        styleActionButton(diagnostics);
+        page.addView(diagnostics, full());
+        diagnostics.setOnClickListener(v -> {
+            boolean micGranted = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+            boolean keySaved = !getSupabasePublishableKey().isEmpty();
+            boolean notificationAccessOn = isNotificationAccessEnabled();
+            boolean accessibilityOn = isMessageAccessibilityEnabled();
+            String report = "JARVIS: " + (jarvisEnabled ? "ON" : "OFF")
+                    + "\nMicrophone permission: " + (micGranted ? "Granted" : "Not granted")
+                    + "\nSupabase key: " + (keySaved ? "Saved locally" : "Not configured")
+                    + "\nNotification access: " + (notificationAccessOn ? "Enabled" : "Disabled")
+                    + "\nMessage accessibility: " + (accessibilityOn ? "Enabled" : "Disabled")
+                    + "\nForeground session: " + (getSharedPreferences(PREFS_NAME, MODE_PRIVATE).getBoolean("jarvis_service_running", false) ? "Running" : "Not running")
+                    + "\nTTS engine: " + (ttsReady ? "Ready" : "Unavailable");
+            new AlertDialog.Builder(this).setTitle("Local Diagnostics").setMessage(report).setPositiveButton("OK", null).show();
+        });
+
         TextView note = new TextView(this);
         note.setText("AI chat messages are sent to the configured Supabase AI service; recent conversation context is saved on this phone. Notifications are read only when you explicitly ask, with a separate ON/OFF control. Notification text is sent to Supabase only when you explicitly ask JARVIS to explain or smart-reply. CALL STATUS MONITOR only detects ringing while JARVIS is running. Regular SIM-call AI audio is not included: JARVIS cannot hear or speak to the caller.");
         note.setTextSize(12);
-        note.setTextColor(0xFF9A9AAF);
+        note.setTextColor(0xFF716A85);
         note.setPadding(0, dp(16), 0, 0);
         page.addView(note, full());
 
@@ -365,14 +700,22 @@ public class MainActivity extends Activity {
     }
 
     private void toggleContinuousConversation() {
+        if (!jarvisEnabled && !continuousConversationEnabled) {
+            updateStatus("TURN JARVIS ON BEFORE STARTING CONTINUOUS CONVERSATION.");
+            return;
+        }
         continuousConversationEnabled = !continuousConversationEnabled;
         refreshConversationModeButton();
         if (continuousConversationEnabled) {
-            speakLocalized("હવે હું જવાબ આપ્યા પછી ફરી સાંભળવા તૈયાર રહીશ. બંધ કરવા સતત સાંભળવાનું બંધ કર એમ કહેજે.",
-                    "अब मैं जवाब देने के बाद फिर सुनूँगा। बंद करने के लिए Stop Listening कहें।",
-                    "Continuous conversation is on while JARVIS stays open. Say Stop Listening to turn it off.");
+            speakLocalized("હવે Home screen ખુલ્લી હોય ત્યારે જવાબ પછી ફરી સાંભળતો રહીશ. બંધ કરવા સતત સાંભળવાનું બંધ કર એમ કહેજે.",
+                    "Home screen खुली रहने पर मैं जवाब के बाद फिर सुनूँगा। बंद करने के लिए Stop Listening कहें।",
+                    "Continuous conversation is on only while the Home screen stays open. Say Stop Listening to turn it off.");
             if (!ttsReady) listen();
         } else {
+            if (speechRecognizer != null) {
+                try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+                speechRecognizer = null;
+            }
             speakLocalized("સતત સાંભળવાનું બંધ કર્યું.", "लगातार सुनना बंद कर दिया।", "Continuous listening is off.");
         }
     }
@@ -542,7 +885,7 @@ public class MainActivity extends Activity {
 
     private void startCallMonitor() {
         if (telephonyManager == null) {
-            speak("આ ફોનમાં call status monitor ઉપલબ્ધ નથી.");
+            speakLocalized("આ ફોનમાં Call Status Monitor ઉપલબ્ધ નથી.", "इस फोन पर Call Status Monitor उपलब्ध नहीं है।", "Call Status Monitor is not available on this phone.");
             return;
         }
         if (phoneStateListener == null) {
@@ -551,7 +894,7 @@ public class MainActivity extends Activity {
                 public void onCallStateChanged(int state, String incomingNumber) {
                     if (state == TelephonyManager.CALL_STATE_RINGING && !ringingAnnounced) {
                         ringingAnnounced = true;
-                        speak("ફોન આવે છે. હું અત્યારે ફક્ત કોલ આવ્યાની જાણ કરી શકું છું; સામેની વ્યક્તિ સાથે હજી વાત કરી શકતો નથી.");
+                        speakLocalized("ફોન આવે છે. હું અત્યારે ફક્ત કોલ આવ્યાની જાણ કરી શકું છું; સામેની વ્યક્તિ સાથે વાત કરી શકતો નથી.", "फोन आ रहा है। मैं अभी केवल कॉल आने की सूचना दे सकता हूँ; कॉल करने वाले से बात नहीं कर सकता।", "Incoming call. I can announce the call, but I cannot talk to the caller.");
                     } else if (state == TelephonyManager.CALL_STATE_IDLE) {
                         ringingAnnounced = false;
                     }
@@ -564,7 +907,7 @@ public class MainActivity extends Activity {
             refreshCallMonitorButton();
             updateStatus("CALL STATUS MONITOR ON — WHILE JARVIS IS RUNNING.");
         } catch (SecurityException e) {
-            speak("કોલની સ્થિતિ જોવા માટે Phone permission જરૂરી છે.");
+            speakLocalized("કોલની સ્થિતિ જોવા માટે Phone permission જરૂરી છે.", "कॉल की स्थिति देखने के लिए Phone permission चाहिए।", "Phone permission is needed to monitor call status.");
         }
     }
 
@@ -594,8 +937,7 @@ public class MainActivity extends Activity {
                 listen();
             } else {
                 continuousConversationEnabled = false;
-                refreshConversationModeButton();
-                speak("માઇક્રોફોનની મંજૂરી વગર હું અવાજ સાંભળી શકતો નથી.");
+                if (settingsVisible) updateStatus("MICROPHONE PERMISSION WAS NOT GRANTED.");
             }
         } else if (requestCode == PHONE_PERMISSION && grantResults.length > 0
                 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
@@ -608,6 +950,10 @@ public class MainActivity extends Activity {
             } else {
                 updateStatus("BLUETOOTH PERMISSION NOT GRANTED. NORMAL AUDIO WILL BE USED.");
             }
+        } else if (requestCode == NOTIFICATION_PERMISSION) {
+            updateStatus(grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
+                    ? "SESSION NOTIFICATION PERMISSION GRANTED."
+                    : "NOTIFICATION PERMISSION NOT GRANTED; ANDROID MAY HIDE THE SESSION NOTICE.");
         } else if (requestCode == CONTACT_PERMISSION) {
             if (grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED
                     && pendingContactMessage != null) {
@@ -616,16 +962,8 @@ public class MainActivity extends Activity {
                 resolveContactAndPrepareMessage(command);
             } else {
                 pendingContactMessage = null;
-                speak("Contacts permission મળ્યું નથી. તમે નંબરથી WhatsApp મેસેજ તૈયાર કરી શકો છો.");
+                speakLocalized("Contacts permission મળ્યું નથી. તમે નંબરથી મેસેજ તૈયાર કરી શકો છો.", "Contacts permission नहीं मिली। आप नंबर से मैसेज तैयार कर सकते हैं।", "Contacts permission was not granted. You can prepare a message using a phone number.");
             }
-        }
-    }
-
-    private void submitTypedCommand() {
-        String value = commandInput.getText().toString().trim();
-        if (!value.isEmpty()) {
-            commandInput.setText("");
-            handleCommand(value);
         }
     }
 
@@ -635,21 +973,21 @@ public class MainActivity extends Activity {
         panel.setGravity(Gravity.CENTER);
 
         GradientDrawable bg = new GradientDrawable();
-        bg.setColor(0xFF0B2035);
+        bg.setColor(0xFFECE8FA);
         bg.setCornerRadius(dp(10));
-        bg.setStroke(dp(1), 0xFF1A7898);
+        bg.setStroke(dp(1), 0xFFD2C8EF);
         panel.setBackground(bg);
 
         TextView top = new TextView(this);
         top.setText(heading);
         top.setTextSize(10);
-        top.setTextColor(0xFF78AFCB);
+        top.setTextColor(0xFF81789F);
 
         TextView bottom = new TextView(this);
         bottom.setText(value);
         bottom.setTextSize(14);
         bottom.setTypeface(null, Typeface.BOLD);
-        bottom.setTextColor(0xFF72E7FF);
+        bottom.setTextColor(0xFF51418A);
 
         panel.addView(top);
         panel.addView(bottom);
@@ -657,9 +995,9 @@ public class MainActivity extends Activity {
     }
 
     private void styleActionButton(Button button) {
-        button.setTextColor(0xFF061426);
+        button.setTextColor(0xFF35285F);
         button.setBackgroundTintList(
-                android.content.res.ColorStateList.valueOf(0xFF72E7FF));
+                android.content.res.ColorStateList.valueOf(0xFFE1D9FA));
         button.setAllCaps(true);
     }
 
@@ -671,11 +1009,36 @@ public class MainActivity extends Activity {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
 
+    private boolean isMaleNamedVoice(android.speech.tts.Voice voice) {
+        if (voice == null || voice.getName() == null) return false;
+        return voice.getName().matches("(?iu).*(?:^|[\\W_])(male|masculine)(?:[\\W_]|$).*");
+    }
+
     private void setVoiceLanguage() {
         if (ttsReady && tts != null) {
-            int result = tts.setLanguage(Locale.forLanguageTag(localeTag));
+            Locale wantedLocale = Locale.forLanguageTag(localeTag);
+            int result = tts.setLanguage(wantedLocale);
+            String savedVoice = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                    .getString("voice_name", "");
+            java.util.Set<android.speech.tts.Voice> voices = tts.getVoices();
+            android.speech.tts.Voice savedChoice = null;
+            android.speech.tts.Voice maleChoice = null;
+            if (voices != null) {
+                for (android.speech.tts.Voice voice : voices) {
+                    if (voice == null || voice.getLocale() == null
+                            || !wantedLocale.getLanguage().equalsIgnoreCase(voice.getLocale().getLanguage())) continue;
+                    if (!savedVoice.isEmpty() && savedVoice.equals(voice.getName())) savedChoice = voice;
+                    if (maleChoice == null && isMaleNamedVoice(voice)) maleChoice = voice;
+                }
+            }
+            android.speech.tts.Voice preferred = maleChoice != null
+                    ? (isMaleNamedVoice(savedChoice) ? savedChoice : maleChoice) : savedChoice;
+            if (preferred != null && tts.setVoice(preferred) == TextToSpeech.SUCCESS) {
+                getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
+                        .putString("voice_name", preferred.getName()).apply();
+            }
             tts.setSpeechRate(0.90f);
-            tts.setPitch(0.82f);
+            tts.setPitch(0.78f);
             if (result == TextToSpeech.LANG_MISSING_DATA
                     || result == TextToSpeech.LANG_NOT_SUPPORTED) {
                 updateStatus("SELECTED TTS LANGUAGE IS NOT INSTALLED.");
@@ -684,7 +1047,7 @@ public class MainActivity extends Activity {
     }
 
     private void updateStatus(String text) {
-        if (status != null) status.setText("JARVIS • " + text);
+        if (settingsVisible && status != null) status.setText("JARVIS • " + text);
     }
 
     private void addLine(String who, String text) {
@@ -703,48 +1066,112 @@ public class MainActivity extends Activity {
         }
     }
 
+    private boolean canUseBluetoothScoForAssistantSpeech() {
+        if (!bluetoothScoConnected) return false;
+        if (audioManager != null) {
+            int mode = audioManager.getMode();
+            if (mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE) return false;
+        }
+        if (telephonyManager != null
+                && checkSelfPermission(Manifest.permission.READ_PHONE_STATE) == PackageManager.PERMISSION_GRANTED) {
+            try {
+                if (telephonyManager.getCallState() != TelephonyManager.CALL_STATE_IDLE) return false;
+            } catch (SecurityException ignored) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int speakOnConfiguredRoute(String text, String utteranceId) {
+        if (tts == null) return TextToSpeech.ERROR;
+        if (canUseBluetoothScoForAssistantSpeech()) {
+            Bundle audioParams = new Bundle();
+            audioParams.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
+                    AudioManager.STREAM_VOICE_CALL);
+            return tts.speak(text, TextToSpeech.QUEUE_FLUSH, audioParams, utteranceId);
+        }
+        return tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId);
+    }
+
     private void speak(String text) {
+        pendingSpeechAction = null;
+        pendingSpeechActionId = "";
+        updateStatus("RESPONSE READY");
+        addLine("JARVIS", text);
+        if (ttsReady && tts != null) speakOnConfiguredRoute(text, "JARVIS_REPLY");
+    }
+
+    private void speakThen(String text, String utteranceId, Runnable afterSpeech) {
         updateStatus("RESPONSE READY");
         addLine("JARVIS", text);
         if (ttsReady && tts != null) {
-            if (bluetoothScoConnected) {
-                Bundle audioParams = new Bundle();
-                audioParams.putInt(TextToSpeech.Engine.KEY_PARAM_STREAM,
-                        AudioManager.STREAM_VOICE_CALL);
-                tts.speak(text, TextToSpeech.QUEUE_FLUSH, audioParams, "JARVIS_REPLY");
-            } else {
-                tts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "JARVIS_REPLY");
+            pendingSpeechAction = afterSpeech;
+            pendingSpeechActionId = utteranceId;
+            int result = speakOnConfiguredRoute(text, utteranceId);
+            if (result == TextToSpeech.ERROR) {
+                pendingSpeechAction = null;
+                pendingSpeechActionId = "";
+                new AlertDialog.Builder(this)
+                        .setTitle("Voice announcement unavailable")
+                        .setMessage("JARVIS could not announce this action. Continue only if you still want the visible notification text sent to the configured AI service.")
+                        .setPositiveButton("CONTINUE", (dialog, which) -> afterSpeech.run())
+                        .setNegativeButton("CANCEL", null).show();
             }
+        } else {
+            new AlertDialog.Builder(this)
+                    .setTitle("Confirm AI processing")
+                    .setMessage("JARVIS voice is unavailable. Continue only if you want the visible notification text sent to the configured AI service.")
+                    .setPositiveButton("CONTINUE", (dialog, which) -> afterSpeech.run())
+                    .setNegativeButton("CANCEL", null).show();
         }
     }
 
     private void listen() {
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO)
-                != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(
-                    new String[]{Manifest.permission.RECORD_AUDIO},
-                    AUDIO_PERMISSION);
+        // Voice capture is available only from the enabled Home/Core session
+        // or its foreground continuous-conversation loop.
+        if (!jarvisEnabled || !activityResumed || settingsVisible || aiRequestInProgress) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, AUDIO_PERMISSION);
             return;
         }
-
-        Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL,
-                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag);
-        intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag);
-        intent.putExtra(RecognizerIntent.EXTRA_PROMPT, promptForLanguage());
-
-        try {
-            startActivityForResult(intent, SPEECH_REQUEST);
-        } catch (Exception e) {
-            continuousConversationEnabled = false;
-            refreshConversationModeButton();
-            speak("આ ફોનમાં speech recognition service ઉપલબ્ધ નથી.");
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            if (settingsVisible) updateStatus("SPEECH RECOGNITION IS NOT AVAILABLE ON THIS DEVICE.");
+            return;
         }
-    }
-
-    private String promptForLanguage() {
-        return "JARVIS is listening. Speak in the selected language.";
+        try {
+            if (speechRecognizer != null) {
+                try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+            }
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this);
+            speechRecognizer.setRecognitionListener(new RecognitionListener() {
+                @Override public void onReadyForSpeech(Bundle params) { }
+                @Override public void onBeginningOfSpeech() { }
+                @Override public void onRmsChanged(float rmsdB) { }
+                @Override public void onBufferReceived(byte[] buffer) { }
+                @Override public void onEndOfSpeech() { }
+                @Override public void onError(int error) {
+                    if (continuousConversationEnabled && activityResumed && !settingsVisible) {
+                        continuousConversationEnabled = false;
+                        runOnUiThread(() -> refreshConversationModeButton());
+                    }
+                }
+                @Override public void onResults(Bundle results) {
+                    ArrayList<String> matches = results.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
+                    if (matches != null && !matches.isEmpty()) handleCommand(matches.get(0));
+                }
+                @Override public void onPartialResults(Bundle partialResults) { }
+                @Override public void onEvent(int eventType, Bundle params) { }
+            });
+            Intent intent = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeTag);
+            intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_PREFERENCE, localeTag);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false);
+            speechRecognizer.startListening(intent);
+        } catch (Exception e) {
+            if (settingsVisible) updateStatus("VOICE INPUT COULD NOT START.");
+        }
     }
 
     @Override
@@ -759,27 +1186,17 @@ public class MainActivity extends Activity {
             return;
         }
 
-        if (request == SPEECH_REQUEST && result == RESULT_OK && data != null) {
-            ArrayList<String> matches =
-                    data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
 
-            if (matches != null && !matches.isEmpty()) {
-                handleCommand(matches.get(0));
-            } else {
-                updateStatus("PLEASE TRY SPEAKING AGAIN.");
-                if (continuousConversationEnabled) listen();
-            }
-        } else if (request == SPEECH_REQUEST && continuousConversationEnabled) {
-            continuousConversationEnabled = false;
-            refreshConversationModeButton();
-            updateStatus("CONTINUOUS CONVERSATION STOPPED.");
-        }
     }
 
     private void handleCommand(String raw) {
         clearPendingMessageSend();
-        String q = raw.toLowerCase(Locale.ROOT).trim();
-        addLine("YOU", raw);
+        String command = raw == null ? "" : raw.trim();
+        // Allow the user to address JARVIS by name without swallowing the
+        // actual command or question that follows the name.
+        command = command.replaceFirst("(?iu)^(?:jarvis|જાર્વિસ|जार्विस)[, ]+", "");
+        String q = command.toLowerCase(Locale.ROOT).trim();
+        addLine("YOU", raw == null ? "" : raw);
 
         if (containsAny(q, "stop listening", "stop conversation", "સતત સાંભળવાનું બંધ",
                 "સાંભળવાનું બંધ કર", "सुनना बंद करो", "बातचीत बंद करो")) {
@@ -787,10 +1204,10 @@ public class MainActivity extends Activity {
             refreshConversationModeButton();
             speakLocalized("સતત સાંભળવાનું બંધ કર્યું.", "लगातार सुनना बंद कर दिया।", "Continuous conversation is off.");
 
-        } else if (trySmartReplyToLastNotification(raw)) {
+        } else if (trySmartReplyToLastNotification(command)) {
             // Explicit smart-reply command: AI drafts one reply and a notification action sends it.
 
-        } else if (tryReplyToLastNotification(raw)) {
+        } else if (tryReplyToLastNotification(command)) {
             // Explicit direct reply command handled through the latest visible notification action.
 
         } else if (containsAny(q, "નોટિફિકેશન સમજાવ", "મેસેજનો અર્થ સમજાવ",
@@ -821,7 +1238,7 @@ public class MainActivity extends Activity {
             speakLocalized("બેટરી " + level + " ટકા છે.",
                     "बैटरी " + level + " प्रतिशत है।", "Battery is at " + level + " percent.");
 
-        } else if (tryOpenPrefilledMessage(raw)) {
+        } else if (tryOpenPrefilledMessage(command)) {
             // Explicit send command is armed for the one-shot accessibility sender.
 
         } else if (containsAny(q, "યુટ્યુબ", "youtube")) {
@@ -893,12 +1310,12 @@ public class MainActivity extends Activity {
                 "નમસ્કાર", "नमस्ते", "हेलो") || q.equals("hi")) {
             speakLocalized("હા, બોલો. હું સાંભળું છું.", "जी, बोलिए। मैं सुन रहा हूँ।", "Yes, go ahead. I'm listening.");
 
-        } else if (containsAny(q, "jarvis", "જાર્વિસ", "जार्विस")) {
+        } else if (q.equals("jarvis") || q.equals("જાર્વિસ") || q.equals("जार्विस")) {
             speakLocalized("હા, બોલો.", "जी, बोलिए।", "Yes, go ahead.");
-        } else if (tryOpenInstalledApp(raw)) {
+        } else if (tryOpenInstalledApp(command)) {
             // Generic installed-app launcher handled locally.
         } else {
-            askAI(raw);
+            askAI(command);
         }
     }
 
@@ -956,9 +1373,9 @@ public class MainActivity extends Activity {
     private void openMessageAccessibilitySettings() {
         try {
             startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
-            speak("Accessibility settings ખોલું છું. Installed services માં JARVIS Message Sender ચાલુ કરજો.");
+            speakLocalized("Accessibility settings ખોલું છું. Installed services માં JARVIS Message Sender ચાલુ કરજો.", "Accessibility settings खोल रहा हूँ। Installed services में JARVIS Message Sender चालू करें।", "Opening Accessibility settings. Turn on JARVIS Message Sender under Installed services.");
         } catch (Exception e) {
-            speak("આ ફોનમાં Accessibility settings ખોલી શકાતું નથી.");
+            speakLocalized("આ ફોનમાં Accessibility settings ખોલી શકાતું નથી.", "इस फोन पर Accessibility settings नहीं खुल सकीं।", "Accessibility settings could not be opened on this phone.");
         }
     }
 
@@ -991,7 +1408,7 @@ public class MainActivity extends Activity {
         String body = matcher.group(3).trim();
         String digits = phone.replace("+", "");
         if (digits.length() < 8 || digits.length() > 15 || body.isEmpty()) {
-            speak("નંબર અથવા મેસેજ બરાબર સમજાયો નથી. ફરીથી કહો.");
+            speakLocalized("નંબર અથવા મેસેજ બરાબર સમજાયો નથી. ફરીથી કહો.", "नंबर या मैसेज ठीक से समझ नहीं आया। फिर से बोलें।", "I couldn't understand the number or message. Please try again.");
             return true;
         }
 
@@ -1020,13 +1437,13 @@ public class MainActivity extends Activity {
                 startActivity(intent);
             }
             if (autoSendArmed) {
-                speak("તારો મોકલવાનો આદેશ મળ્યો. મેસેજનું લખાણ બરાબર મેળ ખાતાં JARVIS Send દબાવવાનો પ્રયાસ કરશે.");
+                speakLocalized("મોકલવાનો આદેશ મળ્યો. મેસેજનું લખાણ મેળ ખાતાં JARVIS Send દબાવવાનો પ્રયાસ કરશે.", "भेजने का आदेश मिला। मैसेज का टेक्स्ट मिलते ही JARVIS Send दबाने की कोशिश करेगा।", "Send command received. JARVIS will try to press Send only if the draft text matches.");
             } else {
-                speak("મેસેજ તૈયાર કર્યો છે. JARVIS દ્વારા Send કરવા પહેલાં Accessibility settings માં JARVIS Message Sender ચાલુ કર; નહીં તો તારે જાતે Send દબાવવું પડશે.");
+                speakLocalized("મેસેજ તૈયાર છે. JARVIS દ્વારા Send કરવા Accessibility settings માં JARVIS Message Sender ચાલુ કર; નહીં તો જાતે Send દબાવ.", "मैसेज तैयार है। JARVIS से भेजने के लिए Accessibility settings में JARVIS Message Sender चालू करें; नहीं तो खुद Send दबाएँ।", "The message is ready. Enable JARVIS Message Sender in Accessibility settings, or press Send yourself.");
             }
         } catch (Exception e) {
             clearPendingMessageSend();
-            speak("મેસેજ એપ ખોલી શકાઈ નથી. એપ ઇન્સ્ટોલ છે કે નહીં તપાસો.");
+            speakLocalized("મેસેજ એપ ખોલી શકાઈ નથી. એપ ઇન્સ્ટોલ છે કે નહીં તપાસો.", "मैसेज ऐप नहीं खुला। जाँचें कि ऐप इंस्टॉल है।", "The messaging app couldn't be opened. Check that it is installed.");
         }
         return true;
     }
@@ -1039,7 +1456,7 @@ public class MainActivity extends Activity {
     private void resolveContactAndPrepareMessage(String raw) {
         java.util.regex.Matcher m = java.util.regex.Pattern.compile(
                 "(?iu)^(whatsapp|વોટ્સએપ|sms|ટેક્સ્ટ|telegram|ટેલિગ્રામ)\\s+(?:message\\s+to\\s+|to\\s+|મેસેજ\\s+)?([\\p{L}][\\p{L} .'-]{1,45}?)\\s+(?:ને\\s+મેસેજ\\s+મોકલ\\s+કે|ને\\s+કહે\\s+કે|saying|ને\\s+મેસેજ\\s+લખો|ને\\s+ટેક્સ્ટ\\s+મોકલ\\s+કે)\\s+(.+)$").matcher(raw.trim());
-        if (!m.matches()) { speak("કોન્ટેક્ટનું નામ અથવા મેસેજ સમજાયો નથી. ફરીથી કહો."); return; }
+        if (!m.matches()) { speakLocalized("કોન્ટેક્ટનું નામ અથવા મેસેજ સમજાયો નથી. ફરીથી કહો.", "कॉन्टैक्ट का नाम या मैसेज समझ नहीं आया। फिर से बोलें।", "I couldn't understand the contact name or message. Please try again."); return; }
         final String service = m.group(1).toLowerCase(Locale.ROOT);
         final String contactName = m.group(2).trim();
         final String body = m.group(3).trim();
@@ -1062,10 +1479,15 @@ public class MainActivity extends Activity {
                 }
             }
         } catch (Exception e) {
-            speak("ફોનના Contacts વાંચી શક્યા નથી.");
+            speakLocalized("ફોનના Contacts વાંચી શક્યો નથી.", "फोन के Contacts नहीं पढ़ सका।", "I couldn't read the phone contacts.");
             return;
         } finally { if (cursor != null) cursor.close(); }
-        if (numbers.isEmpty()) { speak(contactName + " નામનો નંબર Contactsમાં મળ્યો નથી."); return; }
+        if (numbers.isEmpty()) {
+            speakLocalized(contactName + " નામનો નંબર Contactsમાં મળ્યો નથી.",
+                    contactName + " नाम का नंबर Contacts में नहीं मिला।",
+                    "I couldn't find a phone number for " + contactName + " in Contacts.");
+            return;
+        }
         if (numbers.size() == 1) {
             openMessageComposer(service, numbers.get(0), body, contactName);
             return;
@@ -1084,7 +1506,7 @@ public class MainActivity extends Activity {
         String phone = rawNumber.replaceAll("[^0-9+]", "");
         String digits = phone.replace("+", "");
         if (digits.length() < 8 || digits.length() > 15) {
-            speak("કોન્ટેક્ટનો ફોન નંબર યોગ્ય નથી."); return;
+            speakLocalized("કોન્ટેક્ટનો ફોન નંબર યોગ્ય નથી.", "कॉन्टैक्ट का फोन नंबर सही नहीं है।", "The contact's phone number is invalid."); return;
         }
         try {
             Intent intent;
@@ -1107,13 +1529,17 @@ public class MainActivity extends Activity {
             }
             startActivity(intent);
             if (autoSendArmed) {
-                speak(name + " ને મેસેજ મોકલવાનો આદેશ મળ્યો. લખાણ મેળ ખાતાં JARVIS Send દબાવવાનો પ્રયાસ કરશે.");
+                speakLocalized(name + " ને મેસેજ મોકલવાનો આદેશ મળ્યો. લખાણ મેળ ખાતાં JARVIS Send દબાવવાનો પ્રયાસ કરશે.",
+                        name + " को मैसेज भेजने का आदेश मिला। टेक्स्ट मिलते ही JARVIS Send दबाने की कोशिश करेगा।",
+                        "Send command received for " + name + ". JARVIS will press Send only if the draft matches.");
             } else {
-                speak(name + " માટે મેસેજ તૈયાર છે. JARVIS Send માટે Accessibility મંજૂરી ચાલુ કર અથવા જાતે Send દબાવ.");
+                speakLocalized(name + " માટે મેસેજ તૈયાર છે. JARVIS Send માટે Accessibility મંજૂરી ચાલુ કર અથવા જાતે Send દબાવ.",
+                        name + " के लिए मैसेज तैयार है। JARVIS से भेजने के लिए Accessibility अनुमति चालू करें या खुद Send दबाएँ।",
+                        "The message for " + name + " is ready. Enable JARVIS Message Sender or press Send yourself.");
             }
         } catch (Exception e) {
             clearPendingMessageSend();
-            speak("પસંદ કરેલી મેસેજ એપ ખોલી શકાતી નથી.");
+            speakLocalized("પસંદ કરેલી મેસેજ એપ ખોલી શકાતી નથી.", "चुना गया मैसेज ऐप नहीं खुल सका।", "The selected messaging app couldn't be opened.");
         }
     }
 
@@ -1140,13 +1566,14 @@ public class MainActivity extends Activity {
     private void saveSupabasePublishableKey() {
         String value = supabaseKeyInput == null ? "" : supabaseKeyInput.getText().toString().trim();
         if (!isSafePublicKey(value)) {
-            speak("અહીં ફક્ત Supabase Publishable Key અથવા જૂની anon public key મૂકો. service-role key ક્યારેય ન મૂકશો.");
+            speakLocalized("અહીં ફક્ત Supabase Publishable Key અથવા જૂની anon public key મૂકો. service-role key ક્યારેય ન મૂકશો.", "यहाँ केवल Supabase Publishable Key या पुरानी anon public key डालें। service-role key कभी न डालें।", "Enter only a Supabase Publishable Key or legacy anon public key here. Never enter a service-role key.");
             return;
         }
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
-                .putString("supabase_publishable_key", value).apply();
+                .putString("supabase_publishable_key", value)
+                .putBoolean("supabase_setup_prompt_shown", false).apply();
         if (supabaseKeyInput != null) supabaseKeyInput.setText("");
-        speak("AI connection key આ ફોનમાં સાચવી છે.");
+        speakLocalized("AI connection key આ ફોનમાં સાચવી છે.", "AI connection key इस फोन में सेव कर दी है।", "The AI connection key has been saved on this phone.");
     }
 
     private void askAI(String message) {
@@ -1156,11 +1583,32 @@ public class MainActivity extends Activity {
     private void askAI(String message, AiReplyCallback replyCallback) {
         final String publishableKey = getSupabasePublishableKey();
         if (publishableKey.startsWith("PASTE_") || publishableKey.trim().isEmpty()) {
-            speak("AI connection key સેટ નથી. પહેલાં Supabase Publishable Key અહીં સાચવો.");
+            updateStatus("AI CONNECTION NOT CONFIGURED.");
+            SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+            if (!prefs.getBoolean("supabase_setup_prompt_shown", false) && !isFinishing()) {
+                prefs.edit().putBoolean("supabase_setup_prompt_shown", true).apply();
+                AlertDialog setupPrompt = new AlertDialog.Builder(this)
+                        .setTitle("Connect JARVIS AI")
+                        .setMessage("Add your Supabase Publishable Key in Settings → AI Configuration. Never enter a service-role key or Groq secret.")
+                        .setPositiveButton("OPEN SETTINGS", (dialog, which) -> showSettingsScreen())
+                        .setNegativeButton("LATER", null).create();
+                setupPrompt.setOnDismissListener(dialog -> {
+                    if (continuousConversationEnabled && jarvisEnabled && activityResumed
+                            && !settingsVisible) listen();
+                });
+                setupPrompt.show();
+            } else if (continuousConversationEnabled && jarvisEnabled
+                    && activityResumed && !settingsVisible) {
+                // Keep continuous mode responsive without repeating the setup voice prompt.
+                listen();
+            }
             return;
         }
 
         updateStatus("CONNECTING TO JARVIS AI...");
+        aiRequestInProgress = true;
+        final int requestGeneration = ++aiRequestGeneration;
+        final String historySnapshot = conversationHistory.toString();
         aiExecutor.execute(() -> {
             HttpURLConnection connection = null;
             try {
@@ -1185,8 +1633,9 @@ public class MainActivity extends Activity {
                         + "phrases. Keep replies concise and friendly unless the user asks for detail.");
                 messages.put(systemMessage);
 
-                for (int i = 0; i < conversationHistory.length(); i++) {
-                    JSONObject item = conversationHistory.optJSONObject(i);
+                JSONArray requestHistory = new JSONArray(historySnapshot);
+                for (int i = 0; i < requestHistory.length(); i++) {
+                    JSONObject item = requestHistory.optJSONObject(i);
                     if (item != null) messages.put(item);
                 }
 
@@ -1234,15 +1683,17 @@ public class MainActivity extends Activity {
                 String answer = result.optString("reply", "").trim();
                 if (answer.isEmpty()) throw new Exception("AI reply field is empty.");
 
-                conversationHistory.put(userMessage);
                 JSONObject assistantMessage = new JSONObject();
                 assistantMessage.put("role", "assistant");
                 assistantMessage.put("content", answer);
-                conversationHistory.put(assistantMessage);
-                trimAndSaveConversationHistory();
 
                 final String finalAnswer = answer;
                 runOnUiThread(() -> {
+                    if (requestGeneration != aiRequestGeneration || isFinishing()) return;
+                    aiRequestInProgress = false;
+                    conversationHistory.put(userMessage);
+                    conversationHistory.put(assistantMessage);
+                    trimAndSaveConversationHistory();
                     if (replyCallback != null) replyCallback.onReplyGenerated(finalAnswer);
                     else speak(finalAnswer);
                 });
@@ -1251,11 +1702,20 @@ public class MainActivity extends Activity {
                 final String error = e.getMessage() == null
                         ? "Unknown connection error" : e.getMessage();
                 runOnUiThread(() -> {
+                    if (requestGeneration != aiRequestGeneration || isFinishing()) return;
+                    aiRequestInProgress = false;
                     updateStatus("AI CONNECTION FAILED.");
                     if (replyCallback != null) {
-                        speak("AI જવાબ તૈયાર કરી શક્યું નથી. કોઈ મેસેજ મોકલ્યો નથી.");
+                        speakLocalized(
+                                "AI જવાબ તૈયાર કરી શક્યું નથી. કોઈ મેસેજ મોકલ્યો નથી.",
+                                "AI जवाब तैयार नहीं कर पाया। कोई संदेश नहीं भेजा गया।",
+                                "I couldn't prepare the AI reply. No message was sent.");
                     } else {
                         addLine("SYSTEM", error);
+                        speakLocalized(
+                                "AI સેવા સાથે જોડાઈ શક્યો નથી. ઇન્ટરનેટ અથવા Publishable Key તપાસો.",
+                                "AI सेवा से जुड़ नहीं पाया। इंटरनेट या Publishable Key जाँचें।",
+                                "I couldn't connect to the AI service. Check your internet connection or Publishable Key.");
                     }
                 });
             } finally {
@@ -1293,11 +1753,13 @@ public class MainActivity extends Activity {
     }
 
     private void clearConversationHistory() {
+        aiRequestGeneration++;
+        aiRequestInProgress = false;
         conversationHistory = new JSONArray();
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .remove(HISTORY_KEY).apply();
         if (transcript != null) transcript.setText("JARVIS: Conversation memory cleared.");
-        speak("Conversation memory cleared.");
+        speakLocalized("Conversation memory સાફ કરી છે.", "Conversation memory साफ़ कर दी गई है।", "Conversation memory has been cleared.");
     }
 
     private boolean containsAny(String value, String... words) {
@@ -1363,7 +1825,11 @@ public class MainActivity extends Activity {
         Intent launch = getPackageManager().getLaunchIntentForPackage(packageName);
         if (launch != null) {
             speakLocalized(label + " ખોલું છું.", label + " खोल रहा हूँ।", "Opening " + label + ".");
-            startActivity(launch);
+            try {
+                startActivity(launch);
+            } catch (Exception e) {
+                speakLocalized(label + " ખોલી શક્યું નથી.", label + " नहीं खोल पाया।", "Couldn't open " + label + ".");
+            }
         } else {
             speakLocalized(label + " તમારા ફોનમાં ઇન્સ્ટોલ નથી.", label + " आपके फोन में इंस्टॉल नहीं है।", label + " is not installed on this phone.");
         }
@@ -1389,13 +1855,10 @@ public class MainActivity extends Activity {
     }
 
     private void showHelp() {
-        String help = "સમય / time, તારીખ / date, બેટરી / battery, "
-                + "YouTube ખોલો, WhatsApp ખોલો, Chrome ખોલો, અથવા 'open Instagram' કહી કોઈ ઇન્સ્ટોલ કરેલી એપ ખોલો. "
-                + "Maps, Wi-Fi, Bluetooth, brightness, volume, alarm, camera, "
-                + "messages, Settings અને phone dialer ખોલો. "
-                + "'read notifications', 'explain notifications', અથવા 'reply to last message saying ...' અથવા 'reply smartly to last message' પણ કહી શકો. "
-                + "Volume up/down પણ કહી શકો. બીજા પ્રશ્નો JARVIS AI ને મોકલીશ.";
-        speak(help);
+        speakLocalized(
+                "સમય, તારીખ, બેટરી પૂછો; YouTube, WhatsApp, Chrome અથવા કોઈ installed app ખોલવાનું કહો. Wi-Fi, Bluetooth, brightness, volume, alarm, camera, messages, Settings અને dialer ખોલી શકો. 'read notifications', 'explain notifications', 'reply to last message saying ...' અથવા 'reply smartly to last message' કહી શકો. બીજા પ્રશ્નો JARVIS AI ને પૂછો.",
+                "समय, तारीख या बैटरी पूछें; YouTube, WhatsApp, Chrome या कोई installed app खोलने को कहें। Wi-Fi, Bluetooth, brightness, volume, alarm, camera, messages, Settings और dialer खोल सकते हैं। 'read notifications', 'explain notifications', 'reply to last message saying ...' या 'reply smartly to last message' कह सकते हैं। बाकी सवाल JARVIS AI से पूछें।",
+                "Ask for the time, date or battery. Ask JARVIS to open YouTube, WhatsApp, Chrome or another installed app, or open Wi-Fi, Bluetooth, brightness, volume, alarm, camera, messages, Settings and the dialer. You can also say 'read notifications', 'explain notifications', 'reply to last message saying ...' or 'reply smartly to last message'. Ask JARVIS AI other questions.");
     }
 
     private boolean trySmartReplyToLastNotification(String raw) {
@@ -1406,29 +1869,29 @@ public class MainActivity extends Activity {
         if (!requested) return false;
         if (!getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getBoolean("notification_announcements_enabled", false) || !isNotificationAccessEnabled()) {
-            speak("પહેલાં Notification Read ચાલુ કરીને Notification Access મંજૂર કરો.");
+            speakLocalized("પહેલાં Manual Notification Read ચાલુ કરીને Notification Access મંજૂર કરો.", "पहले Manual Notification Read चालू करें और Notification Access की अनुमति दें।", "First turn on Manual Notification Read and grant Notification Access.");
             return true;
         }
         String targetNotificationKey = JarvisNotificationListener.getLatestMessageKey();
         String context = JarvisNotificationListener.getLatestMessageContext(targetNotificationKey);
         if (targetNotificationKey == null || context == null || context.trim().isEmpty()) {
-            speak("છેલ્લી નોટિફિકેશનમાં સીધો Reply વિકલ્પ મળ્યો નથી અથવા તે જૂની છે.");
+            speakLocalized("છેલ્લી નોટિફિકેશનમાં સીધો Reply વિકલ્પ મળ્યો નથી અથવા તે જૂની છે.", "आखिरी notification में सीधा Reply विकल्प नहीं है या वह पुरानी है।", "The latest notification has no direct Reply option or it is no longer active.");
             return true;
         }
         String prompt = "Write one short, natural and polite reply to this incoming message. "
                 + "Use the language of the incoming message where possible and the user's selected language "
                 + localeTag + ". Keep it under 240 characters. Output only the message text, without quotes or explanation. Do not invent facts, "
                 + "make commitments, or reveal private information.\n\n" + context;
-        speak("આ મેસેજનું લખાણ AI service સુધી મોકલીને જવાબ તૈયાર કરીશ; પછી મેસેજ એપમાં મોકલવાનો પ્રયાસ કરીશ.");
-        askAI(prompt, reply -> {
-            if (reply == null || reply.trim().isEmpty() || reply.length() > 500) {
-                speak("જવાબ યોગ્ય કદમાં તૈયાર થયો નથી. કોઈ મેસેજ મોકલ્યો નથી.");
-            } else if (JarvisNotificationListener.replyToMessageKey(targetNotificationKey, reply)) {
-                speak("AI એ જવાબ તૈયાર કર્યો અને મેસેજ એપને મોકલવાનો આદેશ આપ્યો.");
+        speakThen("આ મેસેજનું લખાણ AI service સુધી મોકલીને જવાબ તૈયાર કરીશ; પછી મેસેજ એપમાં મોકલવાનો પ્રયાસ કરીશ.",
+                "JARVIS_SMART_REPLY_ANNOUNCEMENT", () -> askAI(prompt, reply -> {
+            if (reply == null || reply.trim().isEmpty() || reply.trim().length() > 240) {
+                speakLocalized("જવાબ યોગ્ય કદમાં તૈયાર થયો નથી. કોઈ મેસેજ મોકલ્યો નથી.", "जवाब सही लंबाई में तैयार नहीं हुआ। कोई मैसेज नहीं भेजा गया।", "The reply was not within the allowed length. No message was sent.");
+            } else if (JarvisNotificationListener.replyToMessageKey(targetNotificationKey, context, reply)) {
+                speakLocalized("AI એ જવાબ તૈયાર કર્યો અને મેસેજ એપને મોકલવાનો આદેશ આપ્યો.", "AI ने जवाब तैयार किया और मैसेज ऐप को भेजने का आदेश दिया।", "AI prepared the reply and issued the send action to the messaging app.");
             } else {
-                speak("જવાબ તૈયાર થયો, પણ એપે સીધો Reply સ્વીકાર્યો નથી. જવાબ આ રહ્યો: " + reply);
+                speakLocalized("જવાબ તૈયાર થયો, પણ એપે સીધો Reply સ્વીકાર્યો નથી. જવાબ આ રહ્યો: " + reply, "जवाब तैयार हुआ, लेकिन ऐप ने सीधा Reply स्वीकार नहीं किया। जवाब यह है: " + reply, "The reply is ready, but the app did not accept a direct reply. Here is the draft: " + reply);
             }
-        });
+        }));
         return true;
     }
 
@@ -1447,19 +1910,19 @@ public class MainActivity extends Activity {
         }
         if (reply == null) reply = "";
         if (reply.isEmpty()) {
-            speak("જવાબનો મેસેજ શું મોકલવો છે તે કહો.");
+            speakLocalized("જવાબમાં શું મોકલવું છે તે કહો.", "जवाब में क्या भेजना है, बताइए।", "Tell me what you want the reply to say.");
             return true;
         }
         if (!getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
                 .getBoolean("notification_announcements_enabled", false) || !isNotificationAccessEnabled()) {
-            speak("પહેલાં Notification Read ચાલુ કરીને Notification Access મંજૂર કરો.");
+            speakLocalized("પહેલાં Manual Notification Read ચાલુ કરીને Notification Access મંજૂર કરો.", "पहले Manual Notification Read चालू करें और Notification Access की अनुमति दें।", "First turn on Manual Notification Read and grant Notification Access.");
             return true;
         }
         boolean sent = JarvisNotificationListener.replyToLatestMessage(reply);
         if (sent) {
-            speak("જવાબ મોકલવાનો આદેશ મેસેજ એપને આપી દીધો.");
+            speakLocalized("જવાબ મોકલવાનો આદેશ મેસેજ એપને આપી દીધો.", "मैसेज ऐप को जवाब भेजने का आदेश दे दिया है।", "The messaging app has been given the reply-send action.");
         } else {
-            speak("છેલ્લી નોટિફિકેશનમાં ઝડપી Reply વિકલ્પ મળ્યો નથી અથવા તે જૂની છે. આ એપમાં સીધો Reply સપોર્ટ ન હોઈ શકે.");
+            speakLocalized("છેલ્લી નોટિફિકેશનમાં ઝડપી Reply વિકલ્પ મળ્યો નથી અથવા તે જૂની છે.", "आखिरी notification में Quick Reply विकल्प नहीं है या वह पुरानी है।", "The latest notification has no quick-reply option or is no longer active.");
         }
         return true;
     }
@@ -1467,25 +1930,28 @@ public class MainActivity extends Activity {
     private void readQueuedNotifications() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean("notification_announcements_enabled", false)) {
-            speak("નોટિફિકેશન વાંચવાની સુવિધા બંધ છે. પહેલાં સેટિંગમાં ચાલુ કરો.");
+            speakLocalized("નોટિફિકેશન વાંચવાની સુવિધા બંધ છે. પહેલાં ચાલુ કરો.", "Notification पढ़ने की सुविधा बंद है। पहले इसे चालू करें।", "Manual notification reading is off. Turn it on first.");
             return;
         }
         if (!isNotificationAccessEnabled()) {
-            speak("પહેલાં ફોનના Notification Access સેટિંગમાં JARVIS ને મંજૂરી આપો.");
+            speakLocalized("પહેલાં ફોનના Notification Access સેટિંગમાં JARVIS ને મંજૂરી આપો.", "पहले फोन की Notification Access settings में JARVIS को अनुमति दें।", "First allow JARVIS in the phone's Notification Access settings.");
             openNotificationAccessSettings();
             return;
         }
         try {
             JSONArray items = new JSONArray(prefs.getString("pending_notifications", "[]"));
             if (items.length() == 0) {
-                speak("હાલમાં વાંચવા માટે કોઈ નવી નોટિફિકેશન નથી.");
+                speakLocalized("હાલમાં વાંચવા માટે કોઈ નવી નોટિફિકેશન નથી.", "अभी पढ़ने के लिए कोई नई notification नहीं है।", "There are no new notifications to read right now.");
                 return;
             }
             StringBuilder summary = new StringBuilder("નવી નોટિફિકેશન્સ. ");
+            java.util.HashMap<String, String> snapshotsToClear = new java.util.HashMap<>();
             int start = Math.max(0, items.length() - 8);
             for (int i = start; i < items.length(); i++) {
                 JSONObject item = items.optJSONObject(i);
                 if (item == null) continue;
+                String key = item.optString("key", "");
+                if (!key.isEmpty()) snapshotsToClear.put(key, item.toString());
                 String app = item.optString("app", "એક એપ");
                 String title = item.optString("title", "");
                 String body = item.optString("text", "");
@@ -1493,36 +1959,56 @@ public class MainActivity extends Activity {
                 if (!title.isEmpty()) summary.append(title).append(". ");
                 if (!body.isEmpty() && !body.equals(title)) summary.append(body).append(". ");
             }
-            // Remove only the entries actually included in this spoken batch.
-            // Older entries (if any) remain queued for the next explicit request.
+            if (!ttsReady || tts == null) {
+                updateStatus("TEXT-TO-SPEECH UNAVAILABLE. NOTIFICATIONS REMAIN QUEUED.");
+                addLine("SYSTEM", "Text-to-speech is unavailable; saved notifications were not cleared.");
+                return;
+            }
+            pendingNotificationBatchSnapshots = snapshotsToClear;
+            addLine("JARVIS", summary.toString());
+            updateStatus("READING SAVED NOTIFICATIONS.");
+            int result = speakOnConfiguredRoute(summary.toString(),
+                    "JARVIS_NOTIFICATION_BATCH");
+            if (result == TextToSpeech.ERROR) pendingNotificationBatchSnapshots.clear();
+        } catch (Exception e) {
+            speakLocalized("નોટિફિકેશન વાંચી શક્યો નથી.", "Notification पढ़ नहीं सका।", "I couldn't read the notifications.");
+        }
+    }
+
+    private void clearSpokenNotificationBatch() {
+        if (pendingNotificationBatchSnapshots == null || pendingNotificationBatchSnapshots.isEmpty()) return;
+        java.util.HashMap<String, String> completed = new java.util.HashMap<>(pendingNotificationBatchSnapshots);
+        pendingNotificationBatchSnapshots.clear();
+        SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
+        try {
+            JSONArray current = new JSONArray(prefs.getString("pending_notifications", "[]"));
             JSONArray remaining = new JSONArray();
-            for (int i = 0; i < start; i++) {
-                JSONObject item = items.optJSONObject(i);
-                if (item != null) remaining.put(item);
+            for (int i = 0; i < current.length(); i++) {
+                JSONObject item = current.optJSONObject(i);
+                if (item == null) continue;
+                String key = item.optString("key", "");
+                String spokenSnapshot = completed.get(key);
+                if (spokenSnapshot == null || !spokenSnapshot.equals(item.toString())) remaining.put(item);
             }
             prefs.edit().putString("pending_notifications", remaining.toString()).apply();
-            speak(summary.toString());
-            updateStatus("READING SAVED NOTIFICATIONS.");
-        } catch (Exception e) {
-            speak("નોટિફિકેશન વાંચી શક્યો નથી.");
-        }
+        } catch (Exception ignored) { }
     }
 
     private void explainQueuedNotifications() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         if (!prefs.getBoolean("notification_announcements_enabled", false)) {
-            speak("નોટિફિકેશન વાંચવાની સુવિધા બંધ છે. પહેલાં ચાલુ કરો.");
+            speakLocalized("નોટિફિકેશન વાંચવાની સુવિધા બંધ છે. પહેલાં ચાલુ કરો.", "Notification पढ़ने की सुविधा बंद है। पहले इसे चालू करें।", "Manual notification reading is off. Turn it on first.");
             return;
         }
         if (!isNotificationAccessEnabled()) {
-            speak("પહેલાં Notification Access માં JARVIS ને મંજૂરી આપો.");
+            speakLocalized("પહેલાં Notification Access માં JARVIS ને મંજૂરી આપો.", "पहले Notification Access में JARVIS को अनुमति दें।", "First allow JARVIS in Notification Access.");
             openNotificationAccessSettings();
             return;
         }
         try {
             JSONArray items = new JSONArray(prefs.getString("pending_notifications", "[]"));
             if (items.length() == 0) {
-                speak("સમજાવવા માટે કોઈ નવી નોટિફિકેશન નથી.");
+                speakLocalized("સમજાવવા માટે કોઈ નવી નોટિફિકેશન નથી.", "समझाने के लिए कोई नई notification नहीं है।", "There are no new notifications to explain.");
                 return;
             }
             StringBuilder prompt = new StringBuilder(
@@ -1538,10 +2024,11 @@ public class MainActivity extends Activity {
                 prompt.append("Sender/title: ").append(item.optString("title", "")).append("\n");
                 prompt.append("Visible message: ").append(item.optString("text", "")).append("\n\n");
             }
-            speak("તારી વિનંતી પ્રમાણે આ નોટિફિકેશનનું લખાણ સમજાવવા માટે AI service સુધી મોકલીશ.");
-            askAI(prompt.toString());
+            String notificationPrompt = prompt.toString();
+            speakThen("તારી વિનંતી પ્રમાણે આ નોટિફિકેશનનું લખાણ સમજાવવા માટે AI service સુધી મોકલીશ.",
+                    "JARVIS_NOTIFICATION_EXPLAIN_ANNOUNCEMENT", () -> askAI(notificationPrompt));
         } catch (Exception e) {
-            speak("નોટિફિકેશન સમજાવી શક્યો નથી.");
+            speakLocalized("નોટિફિકેશન સમજાવી શક્યો નથી.", "Notification समझा नहीं सका।", "I couldn't explain the notifications.");
         }
     }
 
@@ -1568,10 +2055,10 @@ public class MainActivity extends Activity {
         }
         refreshNotificationToggle();
         if (enabled) {
-            speak("જ્યારે તમે કહેશો ત્યારે નોટિફિકેશન વાંચીશ.");
+            speakLocalized("તમે કહેશો ત્યારે જ નોટિફિકેશન વાંચીશ.", "आप कहेंगे तभी notifications पढ़ूँगा।", "I'll read notifications only when you ask.");
             updateStatus("MANUAL NOTIFICATION READING ON.");
         } else {
-            speak("નોટિફિકેશન વાંચવાનું બંધ કર્યું.");
+            speakLocalized("નોટિફિકેશન વાંચવાનું બંધ કર્યું.", "Notification पढ़ना बंद कर दिया है।", "Manual notification reading is off.");
             updateStatus("MANUAL NOTIFICATION READING OFF.");
         }
     }
@@ -1589,15 +2076,30 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         activityResumed = true;
+        if (jarvisEnabled && !getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                .getBoolean("jarvis_enabled", false)) {
+            jarvisEnabled = false;
+            continuousConversationEnabled = false;
+            refreshPowerButton();
+            refreshConversationModeButton();
+            updateStatus("JARVIS SESSION COULD NOT START. CHECK ANDROID PERMISSIONS.");
+        }
         refreshNotificationToggle();
         refreshMessageAccessibilityButton();
         refreshDefaultPhoneButton();
         refreshBluetoothAudioButton();
+        refreshCallMonitorButton();
+        if (continuousConversationEnabled && jarvisEnabled && speechRecognizer == null
+                && !settingsVisible && !aiRequestInProgress) listen();
     }
 
     @Override
     protected void onPause() {
         activityResumed = false;
+        if (speechRecognizer != null) {
+            try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { }
+            speechRecognizer = null;
+        }
         super.onPause();
     }
 
@@ -1606,12 +2108,20 @@ public class MainActivity extends Activity {
             startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
             updateStatus("ENABLE JARVIS IN NOTIFICATION ACCESS, THEN RETURN.");
         } catch (Exception e) {
-            speak("આ ફોનમાં Notification Access સેટિંગ ખોલી શકાતું નથી.");
+            speakLocalized("આ ફોનમાં Notification Access સેટિંગ ખોલી શકાતું નથી.", "इस फोन पर Notification Access settings नहीं खुल सकीं।", "Notification Access settings could not be opened on this phone.");
         }
     }
 
     @Override
+    public void onBackPressed() {
+        if (settingsVisible) showHomeScreen();
+        else super.onBackPressed();
+    }
+
+    @Override
     protected void onDestroy() {
+        aiRequestGeneration++;
+        aiRequestInProgress = false;
         continuousConversationEnabled = false;
         stopCallMonitor();
         if (bluetoothAudioEnabled) disableBluetoothAudio();
@@ -1619,6 +2129,7 @@ public class MainActivity extends Activity {
             try { unregisterReceiver(bluetoothScoReceiver); } catch (Exception ignored) { }
             bluetoothScoReceiver = null;
         }
+        if (speechRecognizer != null) { try { speechRecognizer.cancel(); speechRecognizer.destroy(); } catch (Exception ignored) { } speechRecognizer = null; }
         if (tts != null) {
             tts.stop();
             tts.shutdown();
@@ -1638,33 +2149,111 @@ public class MainActivity extends Activity {
         @Override
         protected void onDraw(Canvas canvas) {
             super.onDraw(canvas);
-
             float cx = getWidth() / 2f;
             float cy = getHeight() / 2f;
-            float radius = Math.min(getWidth(), getHeight()) * 0.34f;
+            float radius = Math.min(getWidth(), getHeight()) * 0.30f;
+            float phase = (System.currentTimeMillis() % 9000L) / 9000f;
+            float pulse = 0.97f + 0.035f * (float) Math.sin(phase * Math.PI * 2);
+            float rotation = phase * 360f;
+
+            // Soft volumetric glow behind the reactor.
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new android.graphics.RadialGradient(cx, cy, radius * 1.75f,
+                    new int[]{0x6645DFFF, 0x22319CCB, 0x00101930}, null,
+                    android.graphics.Shader.TileMode.CLAMP));
+            canvas.drawCircle(cx, cy, radius * 1.75f, paint);
+            paint.setShader(null);
+
+            // Layered elliptical rings create a perspective / hologram effect.
+            android.graphics.RectF outer = new android.graphics.RectF(
+                    cx - radius * 1.48f, cy - radius * 1.48f,
+                    cx + radius * 1.48f, cy + radius * 1.48f);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeCap(Paint.Cap.ROUND);
+            paint.setStrokeWidth(dp(1.2f));
+            paint.setColor(0x5539BFEF);
+            canvas.drawCircle(cx, cy, radius * 1.48f, paint);
+            canvas.drawCircle(cx, cy, radius * 1.30f, paint);
+
+            canvas.save();
+            canvas.rotate(rotation, cx, cy);
+            canvas.scale(1f, 0.30f, cx, cy);
+            paint.setStrokeWidth(dp(2.4f));
+            paint.setColor(0xCC72E7FF);
+            canvas.drawArc(outer, 12f, 142f, false, paint);
+            paint.setStrokeWidth(dp(1.2f));
+            paint.setColor(0xAA39BFEF);
+            canvas.drawArc(outer, 190f, 118f, false, paint);
+            canvas.restore();
+
+            canvas.save();
+            canvas.rotate(-rotation * 0.62f, cx, cy);
+            canvas.scale(1f, 0.48f, cx, cy);
+            android.graphics.RectF middle = new android.graphics.RectF(
+                    cx - radius * 1.12f, cy - radius * 1.12f,
+                    cx + radius * 1.12f, cy + radius * 1.12f);
+            paint.setStrokeWidth(dp(3));
+            paint.setColor(0xFF39BFEF);
+            canvas.drawArc(middle, 25f, 92f, false, paint);
+            paint.setStrokeWidth(dp(1.5f));
+            paint.setColor(0x8872E7FF);
+            canvas.drawArc(middle, 205f, 112f, false, paint);
+            canvas.restore();
+
+            // Rotating reactor segments and fine radial details.
+            android.graphics.RectF ring = new android.graphics.RectF(
+                    cx - radius * pulse, cy - radius * pulse,
+                    cx + radius * pulse, cy + radius * pulse);
+            paint.setStrokeWidth(dp(4));
+            paint.setColor(0xFF72E7FF);
+            canvas.drawArc(ring, rotation, 88f, false, paint);
+            canvas.drawArc(ring, rotation + 178f, 44f, false, paint);
+            paint.setStrokeWidth(dp(1.5f));
+            paint.setColor(0xAA4CCDF4);
+            canvas.drawArc(ring, -rotation * 1.3f + 72f, 26f, false, paint);
+            canvas.drawArc(ring, -rotation * 1.3f + 252f, 26f, false, paint);
+
+            // Central luminous core with a shaded sphere instead of a flat disc.
+            paint.setStyle(Paint.Style.FILL);
+            paint.setShader(new android.graphics.RadialGradient(
+                    cx - radius * 0.20f, cy - radius * 0.22f, radius * 0.88f,
+                    new int[]{0xFFE5FCFF, 0xFF55D6F5, 0xFF17658E, 0xFF071A33},
+                    new float[]{0f, 0.20f, 0.62f, 1f}, android.graphics.Shader.TileMode.CLAMP));
+            paint.setShadowLayer(dp(22), 0, 0, 0xCC26C8FF);
+            canvas.drawCircle(cx, cy, radius * 0.56f, paint);
+            paint.clearShadowLayer();
+            paint.setShader(null);
 
             paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(2));
-            paint.setColor(0xFF1A7898);
-            canvas.drawCircle(cx, cy, radius, paint);
-
+            paint.setStrokeWidth(dp(1.5f));
+            paint.setColor(0xFFD5F8FF);
+            canvas.drawCircle(cx, cy, radius * 0.56f, paint);
             paint.setStrokeWidth(dp(1));
-            paint.setColor(0xFF72E7FF);
-            canvas.drawCircle(cx, cy, radius * 0.78f, paint);
+            paint.setColor(0x8872E7FF);
+            canvas.drawCircle(cx, cy, radius * 0.43f, paint);
 
+            // Six orbiting energy nodes move at different apparent depths.
             paint.setStyle(Paint.Style.FILL);
-            paint.setColor(0xFF102F49);
-            canvas.drawCircle(cx, cy, radius * 0.58f, paint);
+            for (int i = 0; i < 6; i++) {
+                double angle = phase * Math.PI * 2 * (i % 2 == 0 ? 1 : -0.72)
+                        + i * Math.PI / 3.0;
+                float orbit = radius * (1.02f + (i % 2) * 0.16f);
+                float x = cx + (float) Math.cos(angle) * orbit;
+                float y = cy + (float) Math.sin(angle) * orbit * (0.55f + (i % 3) * 0.08f);
+                paint.setColor(0xAA39BFEF);
+                canvas.drawCircle(x, y, dp(7), paint);
+                paint.setColor(0xFFE0FBFF);
+                canvas.drawCircle(x, y, dp(2.4f), paint);
+            }
 
-            paint.setColor(0xFF72E7FF);
             paint.setTextAlign(Paint.Align.CENTER);
             paint.setTypeface(Typeface.create("sans-serif", Typeface.BOLD));
-            paint.setTextSize(dp(23));
-            canvas.drawText("J", cx, cy + dp(8), paint);
-
-            paint.setTextSize(dp(10));
-            paint.setColor(0xFFB7F3FF);
-            canvas.drawText("SYSTEM ONLINE", cx, cy + radius + dp(25), paint);
+            paint.setTextSize(dp(34));
+            paint.setColor(0xFF06233B);
+            canvas.drawText("J", cx + dp(1), cy + dp(13), paint);
+            paint.setColor(0xFFF0FDFF);
+            canvas.drawText("J", cx, cy + dp(12), paint);
+            if (isShown() && getWindowVisibility() == View.VISIBLE) postInvalidateDelayed(40);
         }
     }
 }

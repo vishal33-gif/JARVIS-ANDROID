@@ -43,7 +43,8 @@ public class JarvisMessageAccessibilityService extends AccessibilityService {
         if (expectedText.trim().isEmpty() || expectedRecipient.length() < 8) return;
 
         AccessibilityNodeInfo root = getRootInActiveWindow();
-        if (root == null) return;
+        if (root == null || root.getPackageName() == null
+                || !expectedPackage.contentEquals(root.getPackageName())) return;
 
         // Fail closed: require both the intended recipient to be visible and
         // the exact message to be inside an editable compose field.
@@ -95,16 +96,6 @@ public class JarvisMessageAccessibilityService extends AccessibilityService {
         return false;
     }
 
-    private boolean containsRecipient(AccessibilityNodeInfo node, String expectedDigits) {
-        if (node == null) return false;
-        if (matchesRecipient(node.getText(), expectedDigits)
-                || matchesRecipient(node.getContentDescription(), expectedDigits)) return true;
-        for (int i = 0; i < node.getChildCount(); i++) {
-            if (containsRecipient(node.getChild(i), expectedDigits)) return true;
-        }
-        return false;
-    }
-
     private boolean matchesRecipient(CharSequence value, String expectedDigits) {
         if (value == null) return false;
         String visible = digitsOnly(value.toString());
@@ -120,7 +111,7 @@ public class JarvisMessageAccessibilityService extends AccessibilityService {
         boolean editable = node.isEditable()
                 || "android.widget.EditText".equals(String.valueOf(node.getClassName()));
         if (editable && value != null
-                && normalize(value.toString()).equals(normalize(expected))) return true;
+                && normalizeDraft(value.toString()).equals(normalizeDraft(expected))) return true;
         for (int i = 0; i < node.getChildCount(); i++) {
             if (containsExactEditableDraft(node.getChild(i), expected)) return true;
         }
@@ -159,6 +150,10 @@ public class JarvisMessageAccessibilityService extends AccessibilityService {
 
     private String digitsOnly(String value) {
         return value == null ? "" : value.replaceAll("[^0-9]", "");
+    }
+
+    private String normalizeDraft(String value) {
+        return value == null ? "" : value.trim().replaceAll("\\s+", " ");
     }
 
     private String normalize(String value) {
