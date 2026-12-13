@@ -1008,7 +1008,9 @@ public class MainActivity extends Activity {
     private int dp(int value) {
         return (int) (value * getResources().getDisplayMetrics().density + 0.5f);
     }
-
+private float dp(float value) {
+    return value * getResources().getDisplayMetrics().density;
+}
     private boolean isMaleNamedVoice(android.speech.tts.Voice voice) {
         if (voice == null || voice.getName() == null) return false;
         return voice.getName().matches("(?iu).*(?:^|[\\W_])(male|masculine)(?:[\\W_]|$).*");
