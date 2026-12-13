@@ -916,16 +916,19 @@ public class MainActivity extends Activity {
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putBoolean("message_send_armed", false)
                 .remove("message_send_package").remove("message_send_text")
-                .remove("message_send_created_at").apply();
+                .remove("message_send_created_at").remove("message_send_recipient").apply();
     }
 
-    private boolean armOneShotMessageSend(String packageName, String message) {
+    private boolean armOneShotMessageSend(String packageName, String message, String recipientPhone) {
+        String recipientDigits = recipientPhone == null ? "" : recipientPhone.replaceAll("[^0-9]", "");
         if (!isMessageAccessibilityEnabled() || packageName == null || packageName.trim().isEmpty()
-                || message == null || message.trim().isEmpty()) return false;
+                || message == null || message.trim().isEmpty()
+                || recipientDigits.length() < 8 || recipientDigits.length() > 15) return false;
         getSharedPreferences(PREFS_NAME, MODE_PRIVATE).edit()
                 .putBoolean("message_send_armed", true)
                 .putString("message_send_package", packageName)
                 .putString("message_send_text", message.trim())
+                .putString("message_send_recipient", recipientDigits)
                 .putLong("message_send_created_at", System.currentTimeMillis())
                 .apply();
         return true;
@@ -960,6 +963,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean tryOpenPrefilledMessage(String raw) {
+        clearPendingMessageSend();
         String text = raw == null ? "" : raw.trim();
         if (looksLikeNamedMessage(text)) {
             if (checkSelfPermission(Manifest.permission.READ_CONTACTS)
@@ -995,20 +999,20 @@ public class MainActivity extends Activity {
             boolean autoSendArmed;
             if (service.contains("sms") || service.contains("ટેક્સ્ટ")) {
                 String smsPackage = android.provider.Telephony.Sms.getDefaultSmsPackage(this);
-                autoSendArmed = armOneShotMessageSend(smsPackage, body);
+                autoSendArmed = armOneShotMessageSend(smsPackage, body, phone);
                 Uri uri = Uri.parse("smsto:" + Uri.encode(phone));
                 Intent intent = new Intent(Intent.ACTION_SENDTO, uri);
                 intent.putExtra("sms_body", body);
                 startActivity(intent);
             } else if (service.contains("telegram") || service.contains("ટેલિગ્રામ")) {
-                autoSendArmed = armOneShotMessageSend("org.telegram.messenger", body);
+                autoSendArmed = armOneShotMessageSend("org.telegram.messenger", body, phone);
                 String encoded = URLEncoder.encode(body, "UTF-8");
                 Intent intent = new Intent(Intent.ACTION_VIEW,
                         Uri.parse("tg://resolve?phone=" + digits + "&text=" + encoded));
                 intent.setPackage("org.telegram.messenger");
                 startActivity(intent);
             } else {
-                autoSendArmed = armOneShotMessageSend("com.whatsapp", body);
+                autoSendArmed = armOneShotMessageSend("com.whatsapp", body, phone);
                 String encoded = URLEncoder.encode(body, "UTF-8");
                 Uri uri = Uri.parse("https://wa.me/" + digits + "?text=" + encoded);
                 Intent intent = new Intent(Intent.ACTION_VIEW, uri);
@@ -1087,16 +1091,16 @@ public class MainActivity extends Activity {
             boolean autoSendArmed;
             if (service.contains("sms") || service.contains("ટેક્સ્ટ")) {
                 String smsPackage = android.provider.Telephony.Sms.getDefaultSmsPackage(this);
-                autoSendArmed = armOneShotMessageSend(smsPackage, body);
+                autoSendArmed = armOneShotMessageSend(smsPackage, body, phone);
                 intent = new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:" + Uri.encode(phone)));
                 intent.putExtra("sms_body", body);
             } else if (service.contains("telegram") || service.contains("ટેલિગ્રામ")) {
-                autoSendArmed = armOneShotMessageSend("org.telegram.messenger", body);
+                autoSendArmed = armOneShotMessageSend("org.telegram.messenger", body, phone);
                 String encoded = URLEncoder.encode(body, "UTF-8");
                 intent = new Intent(Intent.ACTION_VIEW, Uri.parse("tg://resolve?phone=" + digits + "&text=" + encoded));
                 intent.setPackage("org.telegram.messenger");
             } else {
-                autoSendArmed = armOneShotMessageSend("com.whatsapp", body);
+                autoSendArmed = armOneShotMessageSend("com.whatsapp", body, phone);
                 String encoded = URLEncoder.encode(body, "UTF-8");
                 intent = new Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/" + digits + "?text=" + encoded));
                 intent.setPackage("com.whatsapp");
@@ -1548,12 +1552,12 @@ public class MainActivity extends Activity {
     private void toggleNotificationAnnouncements() {
         SharedPreferences prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
         boolean enabled = !prefs.getBoolean("notification_announcements_enabled", false);
-        SharedPreferences.Editor editor = prefs.edit()
-                .putBoolean("notification_announcements_enabled", enabled);
+        prefs.edit().putBoolean("notification_announcements_enabled", enabled).apply();
         if (!enabled) {
-                        JarvisNotificationListener.clearLatestReplyAction();
+            // Keep queued notifications. OFF disables manual reading/replies,
+            // but must not erase notifications already captured locally.
+            JarvisNotificationListener.clearLatestReplyAction();
         }
-        editor.apply();
         refreshNotificationToggle();
         if (enabled) {
             speak("જ્યારે તમે કહેશો ત્યારે નોટિફિકેશન વાંચીશ.");
