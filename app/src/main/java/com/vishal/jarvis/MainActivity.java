@@ -1551,8 +1551,7 @@ public class MainActivity extends Activity {
         SharedPreferences.Editor editor = prefs.edit()
                 .putBoolean("notification_announcements_enabled", enabled);
         if (!enabled) {
-            editor.remove("pending_notifications");
-            JarvisNotificationListener.clearLatestReplyAction();
+                        JarvisNotificationListener.clearLatestReplyAction();
         }
         editor.apply();
         refreshNotificationToggle();
