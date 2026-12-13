@@ -1409,8 +1409,9 @@ public class MainActivity extends Activity {
             speak("પહેલાં Notification Read ચાલુ કરીને Notification Access મંજૂર કરો.");
             return true;
         }
-        String context = JarvisNotificationListener.getLatestMessageContext();
-        if (context == null || context.trim().isEmpty()) {
+        String targetNotificationKey = JarvisNotificationListener.getLatestMessageKey();
+        String context = JarvisNotificationListener.getLatestMessageContext(targetNotificationKey);
+        if (targetNotificationKey == null || context == null || context.trim().isEmpty()) {
             speak("છેલ્લી નોટિફિકેશનમાં સીધો Reply વિકલ્પ મળ્યો નથી અથવા તે જૂની છે.");
             return true;
         }
@@ -1422,7 +1423,7 @@ public class MainActivity extends Activity {
         askAI(prompt, reply -> {
             if (reply == null || reply.trim().isEmpty() || reply.length() > 500) {
                 speak("જવાબ યોગ્ય કદમાં તૈયાર થયો નથી. કોઈ મેસેજ મોકલ્યો નથી.");
-            } else if (JarvisNotificationListener.replyToLatestMessage(reply)) {
+            } else if (JarvisNotificationListener.replyToMessageKey(targetNotificationKey, reply)) {
                 speak("AI એ જવાબ તૈયાર કર્યો અને મેસેજ એપને મોકલવાનો આદેશ આપ્યો.");
             } else {
                 speak("જવાબ તૈયાર થયો, પણ એપે સીધો Reply સ્વીકાર્યો નથી. જવાબ આ રહ્યો: " + reply);
@@ -1492,7 +1493,14 @@ public class MainActivity extends Activity {
                 if (!title.isEmpty()) summary.append(title).append(". ");
                 if (!body.isEmpty() && !body.equals(title)) summary.append(body).append(". ");
             }
-            prefs.edit().remove("pending_notifications").apply();
+            // Remove only the entries actually included in this spoken batch.
+            // Older entries (if any) remain queued for the next explicit request.
+            JSONArray remaining = new JSONArray();
+            for (int i = 0; i < start; i++) {
+                JSONObject item = items.optJSONObject(i);
+                if (item != null) remaining.put(item);
+            }
+            prefs.edit().putString("pending_notifications", remaining.toString()).apply();
             speak(summary.toString());
             updateStatus("READING SAVED NOTIFICATIONS.");
         } catch (Exception e) {
